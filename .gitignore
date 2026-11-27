@@ -1,0 +1,17 @@
+node_modules/
+.output/
+.nitro/
+.vite/
+.tanstack/
+.vercel/
+.grok/
+.project_id
+.env*
+!.env.example
+*.log
+*.sqlite*
+*.tsbuildinfo
+dist/
+coverage/
+attachments/
+screenshots/
