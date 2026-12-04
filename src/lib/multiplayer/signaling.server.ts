@@ -1,5 +1,5 @@
 /**
- * WebRTC signaling over the app database (Neon deployed, PGLite in preview).
+ * WebRTC signaling using the shared database or a single self-hosted process.
  * Only rendezvous traffic passes through here — roster + SDP/ICE relay while a
  * mesh forms; game data then flows peer-to-peer. DB-backed so any serverless
  * instance can serve any poll. Mount at /api/rtc (see the multiplayer-p2p
@@ -13,6 +13,10 @@
 import { z } from "zod";
 import type { Sql } from "@/lib/db";
 import type { PeerRow, RtcPollResponse, SignalRow } from "./p2p";
+import { memorySignaling } from "./signaling-memory.server";
+
+const useMemorySignaling =
+  import.meta.env.MODE === "self-host" && !process.env.DATABASE_URL?.trim();
 
 const ID = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
 const signalSchema = z.object({
@@ -128,6 +132,11 @@ async function handleGet(url: URL): Promise<Response> {
   if (!parsed.success) return json({ error: "invalid query" }, 400);
   const { room, peer, name, since } = parsed.data;
 
+  if (useMemorySignaling) {
+    const result = memorySignaling.poll(room, peer, name, since);
+    return result ? json(result) : json({ error: "signaling capacity reached" }, 429);
+  }
+
   const sql = await sqlClient();
   await ensureSchema(sql);
   if (since === 0 || Math.random() < 0.02) await prune(sql);
@@ -165,6 +174,16 @@ async function handlePost(request: Request): Promise<Response> {
   const parsed = postSchema.safeParse(body);
   if (!parsed.success) return json({ error: "invalid request" }, 400);
   const msg = parsed.data;
+
+  if (useMemorySignaling) {
+    if (msg.op === "leave") {
+      memorySignaling.leave(msg.room, msg.peer);
+    } else if (!memorySignaling.signal(msg.room, msg.to, msg)) {
+      return json({ error: "signaling capacity reached" }, 429);
+    }
+    return json({ ok: true });
+  }
+
   const sql = await sqlClient();
   await ensureSchema(sql);
 

@@ -1,237 +1,143 @@
 import { blobs } from "./blobs";
-import { useListenStore } from "./store";
+import { useListenStore, type ListenState } from "./store";
 import { getCoverUrl } from "./tags";
 import { getSyncedNow } from "./world-time";
 import { toast } from "sonner";
 
 let authorityFlag = true;
-export function setEngineAuthority(v: boolean) {
-  authorityFlag = v;
+export function setEngineAuthority(value: boolean) {
+  authorityFlag = value;
 }
 
-export function isEngineAuthority() {
-  return authorityFlag;
-}
-
-function isiOS() {
-  if (typeof navigator === "undefined") return false;
-  const ua = navigator.userAgent;
-  return /iP(hone|ad|od)/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-}
-
-function formatHint() {
-  if (isiOS()) return "这台 iPhone 请用 FLAC、MP3、M4A 或 WAV 格式。";
-  return "无法播放此格式。请改用 FLAC、MP3、M4A 或 WAV 格式。";
-}
-
-type CaptureHandler = (track: MediaStreamTrack | null) => void;
+type PlayAttempt = { silent: boolean };
 
 class AudioEngine {
   element: HTMLAudioElement | null = null;
-  private follow: HTMLAudioElement | null = null;
   private ctx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
+  private localGain: GainNode | null = null;
   private source: MediaElementAudioSourceNode | null = null;
-  private streamDest: MediaStreamAudioDestinationNode | null = null;
   private freq: Uint8Array<ArrayBuffer> | null = null;
   private loadedUrl: string | null = null;
-  private applying = false;
-  private lastSeekSeq = -1;
-  private lastSyncAt = 0;
-  private lastErrorAt = 0;
-  private remoteStream: MediaStream | null = null;
-  private captureHandler: CaptureHandler | null = null;
-  private published: MediaStreamTrack | null = null;
+  private preparedUrl: string | null = null;
+  private pending: PlayAttempt | null = null;
+  private blocked = false;
+  private reportingTime = false;
+  private startTimer: ReturnType<typeof setTimeout> | null = null;
+  private armedAt: number | null = null;
 
   getCurrentTime(): number | null {
-    if (this.element && this.loadedUrl && Number.isFinite(this.element.currentTime)) {
-      return this.element.currentTime;
-    }
-    return null;
+    const el = this.element;
+    return el && this.loadedUrl && !this.pending?.silent && !el.error && el.readyState >= 1
+      ? el.currentTime
+      : null;
   }
 
   attach() {
-    if (typeof Audio === "undefined") return () => {};
-    if (this.element) return () => {};
-
+    if (typeof Audio === "undefined" || this.element) return () => {};
     const el = new Audio();
-    el.preload = "auto";
     el.setAttribute("playsinline", "true");
     el.setAttribute("webkit-playsinline", "true");
+    el.preload = "auto";
     this.element = el;
 
-    const onTime = () => {
-      if (this.applying) return;
-      const state = useListenStore.getState();
-      // Reset smooth rate correction once local playhead has converged
-      if (el.playbackRate !== 1) {
-        const elapsed = state.playback.playing
-          ? Math.max(0, Math.min(5, (getSyncedNow() - state.playback.at) / 1000))
-          : 0;
-        const expected = state.playback.position + elapsed;
-        if (Math.abs(expected - el.currentTime) < 0.06) {
-          el.playbackRate = 1;
-        }
+    el.ontimeupdate = () => {
+      if (el.paused || this.getCurrentTime() === null || el.seeking) return;
+      this.reportingTime = true;
+      try {
+        useListenStore.getState().reportTime(el.currentTime, el.duration || 0);
+      } finally {
+        this.reportingTime = false;
       }
-      state.reportTime(el.currentTime, el.duration || 0);
       this.syncPosition(el);
     };
-    const onEnded = () => {
+    el.onended = () => {
       el.playbackRate = 1;
-      const s = useListenStore.getState();
-      const t = s.tracks.find((x) => x.id === s.playback.trackId);
-      if (t && blobs.get(t.id)) s.handleEnded(authorityFlag);
-    };
-    const onMeta = () => {
-      const id = useListenStore.getState().playback.trackId;
-      if (id && Number.isFinite(el.duration)) {
-        useListenStore.getState().setDuration(id, el.duration);
+      if (this.loadedUrl && !this.pending?.silent) {
+        useListenStore.getState().handleEnded(authorityFlag);
       }
+    };
+    el.onloadedmetadata = () => {
+      if (!this.loadedUrl || el.currentSrc !== this.loadedUrl) return;
+      const state = useListenStore.getState();
+      this.align(el, state, 0.04);
+      if (state.playback.trackId) state.setDuration(state.playback.trackId, el.duration);
       this.syncPosition(el);
     };
-    const onError = () => {
+    el.oncanplay = () => {
       const state = useListenStore.getState();
-      const track = state.tracks.find((t) => t.id === state.playback.trackId);
-      if (!track || track.ready < 1) return;
-      if (!el.currentSrc) return;
-      const now = Date.now();
-      if (now - this.lastErrorAt < 4000) return;
-      this.lastErrorAt = now;
-      toast(formatHint());
+      this.apply(state, state);
+    };
+    el.onplaying = () => {
+      if (!this.pending?.silent) this.syncMediaSession(useListenStore.getState());
+    };
+    el.onerror = () => {
+      if (!el.error || !this.loadedUrl || el.src !== this.loadedUrl) return;
+      this.preparedUrl = null;
+      useListenStore.getState().setReadyTrack(null);
+      toast("这首音频加载失败，请重新添加文件或检查文件能否播放。");
     };
 
-    el.addEventListener("timeupdate", onTime);
-    el.addEventListener("ended", onEnded);
-    el.addEventListener("loadedmetadata", onMeta);
-    el.addEventListener("error", onError);
-
-    const unsub = useListenStore.subscribe((state, prev) => {
-      void this.apply(state, prev);
-    });
-    void this.apply(useListenStore.getState(), useListenStore.getState());
+    const unsub = useListenStore.subscribe((state, prev) => this.apply(state, prev));
+    const state = useListenStore.getState();
+    this.apply(state, state);
 
     return () => {
-      el.pause();
-      this.stopFollow();
-      el.removeEventListener("timeupdate", onTime);
-      el.removeEventListener("ended", onEnded);
-      el.removeEventListener("loadedmetadata", onMeta);
-      el.removeEventListener("error", onError);
       unsub();
+      this.cancelStart();
+      this.clearSource(el);
+      el.ontimeupdate =
+        el.onended =
+        el.onloadedmetadata =
+        el.oncanplay =
+        el.onplaying =
+        el.onerror =
+          null;
       this.element = null;
-      this.loadedUrl = null;
+      void this.ctx?.close().catch(() => {});
+      this.ctx = this.source = this.analyser = this.localGain = this.freq = null;
+      useListenStore.getState().setReadyTrack(null);
     };
   }
 
   private ensureGraph() {
-    if (this.source || !this.element) return;
-    if (isiOS()) return;
+    if (!this.element || this.source) return;
     try {
-      const ctx = new AudioContext();
+      const ctx = this.ctx ?? new AudioContext();
+      this.ctx = ctx;
+      const gain = ctx.createGain();
+      gain.gain.value = useListenStore.getState().volume;
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 512;
       analyser.smoothingTimeConstant = 0.84;
       const source = ctx.createMediaElementSource(this.element);
       source.connect(analyser);
-      analyser.connect(ctx.destination);
-      this.ctx = ctx;
+      source.connect(gain);
+      gain.connect(ctx.destination);
       this.analyser = analyser;
+      this.localGain = gain;
       this.source = source;
       this.freq = new Uint8Array(analyser.frequencyBinCount);
+      this.element.volume = 1;
     } catch {
-      /* ignore Web Audio graph errors */
+      // Native media still works on browsers without Web Audio.
     }
   }
 
-  setCaptureHandler(fn: CaptureHandler | null) {
-    this.captureHandler = fn;
-    if (fn && this.published) fn(this.published);
-  }
-
-  setRemoteStream(stream: MediaStream | null) {
-    this.remoteStream = stream;
-    if (stream) this.connectAnalyser(stream);
-    this.syncFollow();
-  }
-
-  private captureFrom(el: HTMLAudioElement): MediaStream | null {
-    const anyEl = el as HTMLAudioElement & {
-      captureStream?: () => MediaStream;
-      mozCaptureStream?: () => MediaStream;
-    };
-    try {
-      if (typeof anyEl.captureStream === "function") return anyEl.captureStream();
-      if (typeof anyEl.mozCaptureStream === "function") return anyEl.mozCaptureStream();
-    } catch {
-      return null;
-    }
-    return null;
-  }
-
-  private publishCapture() {
-    const el = this.element;
-    if (!el) return;
-    let stream = this.captureFrom(el);
-    if (!stream && this.ctx && this.source) {
-      if (!this.streamDest) {
-        this.streamDest = this.ctx.createMediaStreamDestination();
-        this.source.connect(this.streamDest);
-      }
-      stream = this.streamDest.stream;
-    }
-    const track = stream?.getAudioTracks()[0] ?? null;
-    if (stream) this.connectAnalyser(stream);
-    if (track === this.published) return;
-    this.published = track;
-    this.captureHandler?.(track);
-  }
-
-  private followEl() {
-    if (this.follow) return this.follow;
-    const el = new Audio();
-    el.setAttribute("playsinline", "true");
-    el.setAttribute("webkit-playsinline", "true");
-    this.follow = el;
-    return el;
-  }
-
-  private stopFollow() {
-    if (!this.follow) return;
-    this.follow.pause();
-    if (this.follow.srcObject) this.follow.srcObject = null;
-  }
-
-  private syncFollow() {
+  unlock() {
     const state = useListenStore.getState();
-    const track = state.tracks.find((t) => t.id === state.playback.trackId);
-    const haveLocal = !!(track && track.ready >= 1 && blobs.get(track.id)?.url);
-    const shouldFollow = !haveLocal && !!this.remoteStream && state.meshConnected > 0;
-    if (!shouldFollow) {
-      // Only stop follow immediately if we are not mid-transition to local audio
-      if (!this.applying) this.stopFollow();
-      return false;
-    }
-    const el = this.followEl();
-    if (el.srcObject !== this.remoteStream) el.srcObject = this.remoteStream;
-    el.volume = state.volume;
-    if (state.playback.playing) {
-      void el.play().then(
-        () => useListenStore.getState().setNeedsGesture(false),
-        () => useListenStore.getState().setNeedsGesture(true),
-      );
-    } else {
-      el.pause();
-    }
-    return true;
+    this.blocked = false;
+    this.resume();
+    this.apply(state, state);
   }
 
-  async resume() {
+  private resume() {
     this.ensureGraph();
-    if (this.ctx?.state === "suspended") await this.ctx.resume();
+    if (this.ctx && this.ctx.state !== "running") void this.ctx.resume().catch(() => {});
   }
 
   getSpectrum(): Uint8Array<ArrayBuffer> | null {
-    if (!this.analyser || !this.freq) return null;
+    if (!this.analyser || !this.freq || this.pending?.silent) return null;
     this.analyser.getByteFrequencyData(this.freq);
     return this.freq;
   }
@@ -246,182 +152,186 @@ class AudioEngine {
       const n = Math.max(1, end - from);
       return Math.min(1, sum / n / 255);
     };
-    return {
-      bass: avg(1, 8),
-      mid: avg(8, 28),
-      high: avg(28, 90),
-    };
+    return { bass: avg(1, 8), mid: avg(8, 28), high: avg(28, 90) };
   }
 
-  private connectAnalyser(stream: MediaStream) {
-    if (this.analyser) return;
-    try {
-      const ctx = this.ctx ?? new AudioContext();
-      this.ctx = ctx;
-      const src = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 512;
-      analyser.smoothingTimeConstant = 0.76;
-      src.connect(analyser);
-      this.analyser = analyser;
-      this.freq = new Uint8Array(analyser.frequencyBinCount);
-    } catch {
-      /* capture/stream tap not available */
-    }
+  private drift(el: HTMLAudioElement, state: ListenState) {
+    const { at, startAt, playing, position } = state.playback;
+    const elapsed =
+      playing && (!state.roomCode || startAt !== null)
+        ? Math.max(0, Math.min(5, (getSyncedNow() - Math.max(at, startAt ?? 0)) / 1000))
+        : 0;
+    const duration = Number.isFinite(el.duration) ? el.duration : Infinity;
+    return Math.min(duration, Math.max(0, position + elapsed)) - el.currentTime;
   }
 
-  private expectedPosition(state: ReturnType<typeof useListenStore.getState>): number {
-    const elapsed = state.playback.playing
-      ? Math.max(0, Math.min(5, (getSyncedNow() - state.playback.at) / 1000))
-      : 0;
-    return Math.max(0, state.playback.position + elapsed);
+  private align(el: HTMLAudioElement, state: ListenState, tolerance: number) {
+    const drift = this.drift(el, state);
+    if (Math.abs(drift) > tolerance) el.currentTime += drift;
+    el.playbackRate = 1;
   }
 
-  private async apply(
-    state: ReturnType<typeof useListenStore.getState>,
-    prev: ReturnType<typeof useListenStore.getState>,
-  ) {
+  private apply(state: ListenState, prev: ListenState) {
     const el = this.element;
-    if (!el) return;
-    el.volume = state.volume;
-
+    if (!el || this.reportingTime) return;
     const track = state.tracks.find((t) => t.id === state.playback.trackId);
-    const url = track && track.ready >= 1 ? blobs.get(track.id)?.url : undefined;
-    const following = this.syncFollow();
-    if (following) {
-      if (this.loadedUrl) {
-        el.pause();
-        el.removeAttribute("src");
-        this.loadedUrl = null;
-      }
-      this.applying = false;
-      return;
-    }
+    const url = track && track.ready >= 1 ? (blobs.get(track.id)?.url ?? null) : null;
+    const sourceChanged = url !== this.loadedUrl;
+    const command = state.playback.seq !== prev.playback.seq;
+    const playingChanged = state.playback.playing !== prev.playback.playing;
+    const startAt = state.roomCode ? state.playback.startAt : null;
 
-    const trackChanged =
-      state.playback.trackId !== prev.playback.trackId || (url !== undefined && url !== this.loadedUrl);
-
-    if (trackChanged) {
-      this.applying = true;
-      if (url) {
-        el.src = url;
-        el.playbackRate = 1;
-        this.loadedUrl = url;
-        const onReady = () => {
-          const liveState = useListenStore.getState();
-          const targetPos = this.expectedPosition(liveState);
-          try {
-            el.currentTime = targetPos;
-          } catch {
-            /* ignore */
-          }
-          this.applying = false;
-          if (liveState.playback.playing) {
-            void this.tryPlay().then(() => {
-              // Seamless handoff: stop remote stream only after local playback starts
-              this.stopFollow();
-            });
-          } else {
-            this.stopFollow();
-          }
-        };
-        if (el.readyState >= 1) onReady();
-        else el.addEventListener("loadedmetadata", onReady, { once: true });
-      } else {
-        el.pause();
-        if (this.loadedUrl) {
-          el.removeAttribute("src");
-        }
-        this.loadedUrl = null;
-        this.applying = false;
-        this.stopFollow();
-      }
-      this.lastSeekSeq = state.playback.seq;
-      this.lastSyncAt = state.playback.at;
-      this.syncMediaSession(state);
-      return;
-    }
-
-    const seekChanged = state.playback.seq !== prev.playback.seq && state.playback.seq !== this.lastSeekSeq;
-    const syncArrived = state.playback.at !== prev.playback.at && state.playback.at !== this.lastSyncAt;
-
-    if (seekChanged && url) {
-      this.applying = true;
-      const targetPos = this.expectedPosition(state);
-      try {
-        if (Math.abs(el.currentTime - targetPos) > 0.08) {
-          el.currentTime = targetPos;
-        }
-        el.playbackRate = 1;
-      } catch {
-        /* metadata not ready */
-      }
-      this.applying = false;
-      this.lastSeekSeq = state.playback.seq;
-      this.lastSyncAt = state.playback.at;
-    } else if (syncArrived && url && !this.applying && !authorityFlag) {
-      this.lastSyncAt = state.playback.at;
-      const expected = this.expectedPosition(state);
-      const drift = expected - el.currentTime;
-      const absDrift = Math.abs(drift);
-      if (absDrift > 1.5 || !state.playback.playing) {
-        if (absDrift > 0.25) {
-          try {
-            el.currentTime = expected;
-          } catch {
-            /* ignore */
-          }
-        }
-        if (el.playbackRate !== 1) el.playbackRate = 1;
-      } else if (absDrift > 0.12) {
-        // Smoothly nudge playbackRate (0.96x–1.04x) to eliminate drift without audible jumps
-        el.playbackRate = Math.min(1.04, Math.max(0.96, 1 + drift * 0.08));
-      } else if (el.playbackRate !== 1) {
-        el.playbackRate = 1;
-      }
-    }
-
-    if (state.playback.playing && el.paused && url) {
-      void this.tryPlay();
-    } else if (!state.playback.playing && !el.paused) {
-      el.pause();
+    if (sourceChanged) {
+      this.pause(el);
+      this.preparedUrl = null;
+      this.loadedUrl = url;
+      this.blocked = false;
       el.playbackRate = 1;
+      if (url) el.src = url;
+      else this.clearSource(el);
+      if (state.readyTrackId !== null) state.setReadyTrack(null);
+    } else if (
+      url &&
+      el.readyState >= 1 &&
+      state.playback !== prev.playback &&
+      !this.pending?.silent
+    ) {
+      if (command || playingChanged) {
+        this.align(el, state, 0.12);
+      } else if (!authorityFlag && !el.seeking) {
+        const drift = this.drift(el, state);
+        if (!state.playback.playing || Math.abs(drift) > 0.45) {
+          this.align(el, state, 0.12);
+        } else {
+          el.playbackRate =
+            Math.abs(drift) > 0.15 ? Math.min(1.04, Math.max(0.96, 1 + drift * 0.06)) : 1;
+        }
+      }
+    }
+
+    this.setVolume(el, this.pending?.silent ? 0 : state.volume);
+
+    if (!state.playback.playing || !url || el.error) {
+      this.cancelStart();
+      this.pause(el);
+      if (playingChanged || sourceChanged) this.blocked = false;
+      if (state.needsGesture && (!state.playback.playing || !url)) this.setNeedsGesture(false);
+    } else if (state.roomCode && startAt === null) {
+      this.cancelStart();
+      if (!this.pending?.silent) this.pause(el);
+      if (state.meshConnected > 0 && el.readyState >= 2 && this.preparedUrl !== url) {
+        this.playElement(el, true);
+      }
+    } else if (startAt !== null && startAt > getSyncedNow()) {
+      if (!el.paused) this.pause(el);
+      this.armStart(startAt);
+    } else if ((el.paused || sourceChanged) && !this.pending?.silent) {
+      this.cancelStart();
+      if (!this.pending && el.readyState >= 1) this.align(el, state, 0.04);
+      this.playElement(el, false);
+    }
+
+    if (sourceChanged || playingChanged || state.playback.startAt !== prev.playback.startAt) {
+      this.syncMediaSession(state);
     }
   }
 
-  private async tryPlay() {
-    if (this.syncFollow()) return;
-    const el = this.element;
-    if (!el?.src) return;
+  private armStart(at: number) {
+    if (this.armedAt === at) return;
+    this.cancelStart();
+    this.armedAt = at;
+    this.startTimer = setTimeout(
+      () => {
+        this.startTimer = this.armedAt = null;
+        const state = useListenStore.getState();
+        this.apply(state, state);
+      },
+      Math.max(0, at - getSyncedNow()),
+    );
+  }
+
+  private cancelStart() {
+    if (this.startTimer !== null) clearTimeout(this.startTimer);
+    this.startTimer = this.armedAt = null;
+  }
+
+  private clearSource(el: HTMLAudioElement) {
+    this.pause(el);
+    el.removeAttribute("src");
+    el.load();
+    this.loadedUrl = this.preparedUrl = null;
+  }
+
+  private pause(el: HTMLAudioElement) {
+    this.pending = null;
+    if (!el.paused) el.pause();
+  }
+
+  private setVolume(el: HTMLAudioElement, volume: number) {
+    if (this.localGain) this.localGain.gain.value = volume;
+    else el.volume = volume;
+  }
+
+  private playElement(el: HTMLAudioElement, silent: boolean) {
+    if (this.pending || this.blocked) return;
+    this.resume();
+    const attempt = { silent };
+    const url = this.loadedUrl;
+    const trackId = useListenStore.getState().playback.trackId;
+    this.pending = attempt;
+    if (silent) this.setVolume(el, 0);
+    void el.play().then(
+      () => {
+        if (this.pending !== attempt) return;
+        this.pending = null;
+        if (silent) {
+          el.pause();
+          const state = useListenStore.getState();
+          this.align(el, state, 0);
+          this.setVolume(el, state.volume);
+          this.preparedUrl = url;
+          state.setReadyTrack(trackId);
+        }
+        this.setNeedsGesture(false);
+      },
+      (error: unknown) => {
+        if (this.pending !== attempt) return;
+        this.pending = null;
+        const state = useListenStore.getState();
+        this.setVolume(el, state.volume);
+        if (error instanceof DOMException && error.name === "NotAllowedError") {
+          this.blocked = true;
+          this.preparedUrl = null;
+          state.setReadyTrack(null);
+          this.setNeedsGesture(true);
+        }
+      },
+    );
+  }
+
+  isReady(trackId: string): boolean {
+    return !!this.preparedUrl && blobs.get(trackId)?.url === this.preparedUrl;
+  }
+
+  private setNeedsGesture(value: boolean) {
     const state = useListenStore.getState();
-    const track = state.tracks.find((t) => t.id === state.playback.trackId);
-    if (!track || track.ready < 1) return;
-    try {
-      if (!isiOS()) await this.resume();
-      await el.play();
-      useListenStore.getState().setNeedsGesture(false);
-      if (!isiOS()) await this.resume();
-      this.publishCapture();
-    } catch {
-      useListenStore.getState().setNeedsGesture(true);
-    }
+    if (state.needsGesture !== value) state.setNeedsGesture(value);
   }
 
-  private syncMediaSession(state: ReturnType<typeof useListenStore.getState>) {
+  private syncMediaSession(state: ListenState) {
     if (typeof navigator === "undefined" || !navigator.mediaSession) return;
     const track = state.tracks.find((t) => t.id === state.playback.trackId);
     try {
+      const cover = track && getCoverUrl(track.id);
       navigator.mediaSession.metadata = track
         ? new MediaMetadata({
             title: track.title,
             artist: track.artist,
             album: track.album || "同频",
-            artwork: getCoverUrl(track.id)
-              ? [{ src: getCoverUrl(track.id)!, sizes: "512x512", type: "image/jpeg" }]
-              : [],
+            artwork: cover ? [{ src: cover, sizes: "512x512", type: "image/jpeg" }] : [],
           })
         : null;
-      navigator.mediaSession.playbackState = state.playback.playing ? "playing" : "paused";
+      navigator.mediaSession.playbackState = this.element?.paused ? "paused" : "playing";
     } catch {
       /* some browsers throw if metadata is locked */
     }

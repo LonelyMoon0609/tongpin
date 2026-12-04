@@ -118,6 +118,11 @@ export const blobs = {
         const tx = db.transaction(STORE_NAME, "readonly");
         const req = tx.objectStore(STORE_NAME).get(id);
         req.onsuccess = () => {
+          const existing = map.get(id);
+          if (existing) {
+            resolve(existing);
+            return;
+          }
           const row = req.result as StoredBlobRow | undefined;
           if (!row?.blob) {
             resolve(undefined);

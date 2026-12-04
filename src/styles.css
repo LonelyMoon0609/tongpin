@@ -1,4 +1,4 @@
-@import "tailwindcss";
+@import "tailwindcss" source("./");
 @import "tw-animate-css";
 
 @theme {
@@ -260,6 +260,20 @@
   isolation: auto;
 }
 
+@media (max-width: 63.999rem) {
+  .app-shell {
+    padding-top: max(1rem, env(safe-area-inset-top));
+    padding-left: max(1rem, env(safe-area-inset-left));
+    padding-right: max(1rem, env(safe-area-inset-right));
+  }
+}
+
+.mobile-sheet {
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  padding-left: max(1rem, env(safe-area-inset-left));
+  padding-right: max(1rem, env(safe-area-inset-right));
+}
+
 @media (min-width: 64rem) {
   html,
   body {
@@ -344,6 +358,7 @@
   .app-shell.desktop-listen {
     grid-template-columns: minmax(0, 1fr) auto;
     max-width: 72rem;
+    z-index: 9;
   }
   .app-shell.desktop-listen.playlist-open {
     max-width: 86rem;

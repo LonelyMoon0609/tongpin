@@ -4,21 +4,54 @@ import { blobs } from "./blobs";
 import { capsFromHello, detectCaps } from "./caps";
 import { makeDemoWav } from "./demo";
 import { engine, setEngineAuthority } from "./engine";
+import {
+  clearIncomingMedia,
+  forgetIncomingMedia,
+  setIncomingMedia,
+  setIncomingMediaVolume,
+  setPeerMediaSharing,
+  stopSharingMedia,
+  useMediaMonitor,
+} from "./media-monitor";
 import { newId } from "./media";
-import { useListenStore } from "./store";
+import { useListenStore, type ListenState } from "./store";
 import { TransferBus } from "./transfer";
 import type { WireMsg } from "./types";
 import { getSyncedNow, syncInternetTime } from "./world-time";
 
-let meshSend: ((data: unknown, peerId?: string) => void) | null = null;
-let lastReceivedSeq = -1;
+let meshSend: P2PRoomHandle["send"] | null = null;
 
 function isWire(data: unknown): data is WireMsg {
-  return !!data && typeof data === "object" && "type" in data && typeof (data as WireMsg).type === "string";
+  return !!data && typeof data === "object" && "type" in data && typeof data.type === "string";
 }
 
-function isAuthority(selfId: string, peers: { id: string }[]) {
-  return peers.every((p) => selfId < p.id);
+function clockPeer(state: ListenState, selfId: string, connected: Set<string>) {
+  const owner = state.tracks.find((track) => track.id === state.playback.trackId)?.ownerId;
+  if (owner && (owner === selfId || connected.has(owner))) return owner;
+  return [...connected, selfId].sort()[0];
+}
+
+function hello(name: string): WireMsg {
+  const caps = detectCaps();
+  return { type: "hello", name, platform: caps.platform, exts: caps.exts, binaryFiles: true };
+}
+
+function snapshot(state: ListenState): WireMsg {
+  const started = state.playback.startAt !== null && state.playback.startAt <= getSyncedNow();
+  const position = started ? engine.getCurrentTime() : null;
+  const track = state.tracks.find((track) => track.id === state.playback.trackId);
+  return {
+    type: "sync",
+    trackId: state.playback.trackId,
+    playing: state.playback.playing,
+    position: position ?? state.playback.position,
+    duration: track?.duration,
+    at: position === null ? state.playback.at : getSyncedNow(),
+    startAt: state.playback.startAt,
+    seq: state.playback.seq,
+    shuffle: state.shuffle,
+    repeat: state.repeat,
+  };
 }
 
 export function RoomMesh({ code, name }: { code: string; name: string }) {
@@ -27,229 +60,297 @@ export function RoomMesh({ code, name }: { code: string; name: string }) {
   return null;
 }
 
-function useListenSync(p2p: P2PRoomHandle) {
+function useListenSync({
+  selfId,
+  room,
+  send,
+  sendDirect,
+  onMessage,
+  onAudio,
+  setAudioTrack,
+  broadcast,
+  peers,
+  joined,
+}: P2PRoomHandle) {
   const transferRef = useRef<TransferBus | null>(null);
-  const prevPeers = useRef<Set<string>>(new Set());
-  const prevOpenChannels = useRef<Set<string>>(new Set());
-  const p2pRef = useRef(p2p);
-  p2pRef.current = p2p;
+  const openPeers = useRef(new Set<string>());
+  const knownPeers = useRef(new Set<string>());
+  const readyPeers = useRef(new Map<string, { trackId: string; seq: number }>());
+  const refreshRoom = useRef<((peerId?: string) => void) | null>(null);
+  const startLeadMs = useRef(700);
 
   useEffect(() => {
     void syncInternetTime();
-    useListenStore.getState().setSelfId(p2p.selfId);
-    meshSend = (data, peerId) => p2p.send(data, peerId);
-    transferRef.current = new TransferBus(
-      (msg, peerId) => p2p.sendDirect(msg, peerId),
-      (msg, peerId) => p2p.send(msg, peerId),
-      p2p.selfId,
-    );
-    engine.setCaptureHandler((track) => p2p.setAudioTrack(track));
-    const offAudio = p2p.onAudio((_from, stream) => engine.setRemoteStream(stream));
-    return () => {
-      meshSend = null;
-      transferRef.current = null;
-      engine.setCaptureHandler(null);
-      engine.setRemoteStream(null);
-      offAudio();
-    };
-  }, [p2p, p2p.selfId, p2p.send, p2p.sendDirect, p2p.setAudioTrack, p2p.onAudio]);
+    useListenStore.getState().setSelfId(selfId);
+    meshSend = send;
+    const transfer = new TransferBus(sendDirect, send);
+    transferRef.current = transfer;
+    const offAudio = onAudio(setIncomingMedia);
+    const offMedia = useMediaMonitor.subscribe((state, prev) => {
+      if (state.sharedTrack === prev.sharedTrack) return;
+      const track = state.sharedRoom === room ? state.sharedTrack : null;
+      setAudioTrack(track);
+      for (const id of openPeers.current) {
+        send({ type: "media-share", sharing: track !== null } satisfies WireMsg, id);
+      }
+    });
+    let applyingRemote = false;
+    let lastRemote: { at: number; seq: number } | undefined;
+    let lastReady: string | null = null;
 
-  useEffect(() => {
-    if (p2p.joined) {
-      if (useListenStore.getState().meshFailed) useListenStore.getState().setMesh(p2p.peers.length, false);
-      return;
-    }
-    const timer = setTimeout(() => {
-      if (p2pRef.current.joined) return;
-      useListenStore.getState().setMesh(0, true);
-    }, 10_000);
-    return () => clearTimeout(timer);
-  }, [p2p.joined, p2p.peers.length]);
-
-  useEffect(() => {
-    const live = p2p.peers;
-    setEngineAuthority(isAuthority(p2p.selfId, p2p.peers));
-    useListenStore.getState().setMesh(live.length, false);
-
-    const now = new Set(live.map((p) => p.id));
-    const newcomers = live.filter((p) => !prevPeers.current.has(p.id));
-    const gone = [...prevPeers.current].filter((id) => !now.has(id));
-    for (const id of gone) {
-      useListenStore.getState().forgetPeer(id);
-      prevOpenChannels.current.delete(id);
-    }
-
-    if (newcomers.length > 0) {
+    const updateReadiness = (peerId?: string) => {
       const state = useListenStore.getState();
-      const livePos = engine.getCurrentTime() ?? state.playback.position;
-      for (const peer of newcomers) {
-        const caps = detectCaps();
-        p2p.send(
-          { type: "hello", name: state.name, platform: caps.platform, exts: caps.exts },
-          peer.id,
-        );
-        p2p.send(
-          {
-            type: "sync",
-            trackId: state.playback.trackId,
-            playing: state.playback.playing,
-            position: livePos,
-            at: getSyncedNow(),
-            seq: state.playback.seq,
-            shuffle: state.shuffle,
-            repeat: state.repeat,
-          } satisfies WireMsg,
-          peer.id,
-        );
+      const trackId = state.playback.trackId;
+      const localReady =
+        trackId && state.readyTrackId === trackId && engine.isReady(trackId) ? trackId : null;
+      const connected = openPeers.current;
+      const seq = state.playback.seq;
+      const readyMessage = { type: "ready", trackId: localReady, seq } satisfies WireMsg;
+      const readyKey = `${seq}:${localReady ?? ""}`;
+      if (peerId) {
+        send(readyMessage, peerId);
+      } else if (readyKey !== lastReady) {
+        lastReady = readyKey;
+        for (const id of connected) send(readyMessage, id);
       }
-    }
-
-    // Trigger file transfer once a peer's reliable DataChannel opens
-    for (const peer of live) {
-      if (peer.channelOpen && !prevOpenChannels.current.has(peer.id)) {
-        prevOpenChannels.current.add(peer.id);
-        const state = useListenStore.getState();
-        const localTracks = state.tracks.filter((t) => blobs.has(t.id));
-        if (localTracks.length > 0) {
-          void transferRef.current?.offerFiles(localTracks, peer.id);
-        }
+      if (
+        !applyingRemote &&
+        localReady &&
+        state.playback.playing &&
+        state.playback.startAt === null &&
+        connected.size > 0 &&
+        clockPeer(state, selfId, connected) === selfId &&
+        [...connected].every((id) => {
+          const ready = readyPeers.current.get(id);
+          return ready?.trackId === localReady && ready.seq === seq;
+        })
+      ) {
+        state.scheduleRoomPlayback(getSyncedNow() + startLeadMs.current);
       }
-    }
+    };
+    refreshRoom.current = updateReadiness;
 
-    prevPeers.current = now;
-  }, [p2p, p2p.peers, p2p.selfId, p2p.send]);
-
-  useEffect(() => {
-    return p2p.onMessage((from, data) => {
+    const offMessage = onMessage((from, data, channel) => {
+      if (data instanceof ArrayBuffer) {
+        transfer.onMessage(from, data);
+        return;
+      }
       if (!isWire(data)) return;
       const store = useListenStore.getState();
       switch (data.type) {
         case "hello": {
-          const isNewPeer = !store.peerNames[from];
           store.rememberPeer(from, data.name);
           const incoming = capsFromHello(data.platform, data.exts);
           if (incoming) store.rememberCaps(from, incoming);
-          if (isNewPeer) {
-            const localTracks = store.tracks.filter((x) => blobs.has(x.id));
-            for (const t of localTracks) {
-              p2p.send({ type: "track", track: { ...t, ready: 0 } }, from);
-            }
-            const peerInfo = p2pRef.current.peers.find((p) => p.id === from);
-            if (peerInfo?.channelOpen && localTracks.length > 0) {
-              void transferRef.current?.offerFiles(localTracks, from);
-            }
-          }
+          if (data.binaryFiles) transfer.useBinary(from);
           break;
         }
         case "playlist":
-          for (const t of data.tracks) store.addRemoteTrack(t);
+          for (const track of data.tracks) store.addRemoteTrack(track);
           break;
         case "track":
-          store.addRemoteTrack(data.track);
           if (data.track.kind === "demo" && !blobs.has(data.track.id)) {
-            const wav = makeDemoWav();
-            blobs.putFile(data.track.id, new File([wav], "晚风.wav", { type: "audio/wav" }));
-            store.setReady(data.track.id, 1);
+            blobs.putFile(
+              data.track.id,
+              new File([makeDemoWav()], "晚风.wav", { type: "audio/wav" }),
+            );
           }
+          store.addRemoteTrack(data.track);
           break;
         case "remove":
-          store.removeTrack(data.trackId);
+          applyingRemote = true;
+          try {
+            store.removeTrack(data.trackId);
+          } finally {
+            applyingRemote = false;
+          }
           break;
         case "file-start":
         case "file-chunk":
         case "file-end":
-          transferRef.current?.onMessage(data);
+          transfer.onMessage(from, data);
+          break;
+        case "ready":
+          if (!Number.isSafeInteger(data.seq)) break;
+          if (typeof data.trackId === "string") {
+            readyPeers.current.set(from, { trackId: data.trackId, seq: data.seq });
+          } else readyPeers.current.delete(from);
+          updateReadiness();
+          break;
+        case "media-share":
+          if (typeof data.sharing === "boolean") setPeerMediaSharing(from, data.sharing);
           break;
         case "ctrl":
-        case "sync":
-          lastReceivedSeq = data.seq;
-          store.applyRemote({
-            trackId: data.trackId,
-            playing:
-              data.type === "ctrl"
-                ? data.action === "play"
-                  ? true
-                  : data.action === "pause"
-                    ? false
-                    : undefined
-                : data.playing,
-            position: data.position,
-            at: data.at,
-            seq: data.seq,
-            shuffle: data.shuffle,
-            repeat: data.repeat,
-          });
+        case "sync": {
+          if (data.seq < store.playback.seq) break;
+          if (data.type === "sync" && data.seq === store.playback.seq) {
+            // The source owns periodic sync for the current song. A waiting listener
+            // must not overwrite its clock when it joins or reconnects.
+            if (store.playback.trackId && !data.trackId) break;
+            if (channel === "state" && from !== clockPeer(store, selfId, openPeers.current)) break;
+            if (
+              data.trackId === store.playback.trackId &&
+              from !== clockPeer(store, selfId, openPeers.current)
+            )
+              break;
+          }
+          if (lastRemote?.seq === data.seq && data.at < lastRemote.at) break;
+          lastRemote = { at: data.at, seq: data.seq };
+          applyingRemote = true;
+          try {
+            if (data.type === "sync" && data.trackId && data.duration) {
+              store.setDuration(data.trackId, data.duration);
+            }
+            store.applyRemote({
+              trackId: data.trackId,
+              playing:
+                data.type === "sync"
+                  ? data.playing
+                  : data.action === "play"
+                    ? true
+                    : data.action === "pause"
+                      ? false
+                      : undefined,
+              position: data.position,
+              at: data.at,
+              startAt: data.startAt,
+              seq: data.seq,
+              shuffle: data.shuffle,
+              repeat: data.repeat,
+            });
+          } finally {
+            applyingRemote = false;
+          }
+          updateReadiness();
           break;
+        }
         case "chat":
           store.addChat({ id: data.id, from, name: data.name, text: data.text, at: data.at });
           break;
-        default:
-          break;
       }
     });
-  }, [p2p]);
 
-  useEffect(() => {
-    const unsub = useListenStore.subscribe((s, prev) => {
-      const live = p2pRef.current.peers.length > 0;
-      if (!live) return;
-
-      // Broadcast nickname updates without tearing down WebRTC connections
-      if (s.name !== prev.name) {
-        const caps = detectCaps();
-        p2pRef.current.send({
-          type: "hello",
-          name: s.name,
-          platform: caps.platform,
-          exts: caps.exts,
-        } satisfies WireMsg);
+    const unsubscribe = useListenStore.subscribe((state, prev) => {
+      const connected = openPeers.current;
+      if (state.volume !== prev.volume) setIncomingMediaVolume(state.volume);
+      if (state.playback.playing && !prev.playback.playing) stopSharingMedia();
+      if (state.playback.trackId !== prev.playback.trackId || state.tracks !== prev.tracks) {
+        setEngineAuthority(clockPeer(state, selfId, connected) === selfId);
       }
-
-      const seqChanged = s.playback.seq !== prev.playback.seq && s.playback.seq !== lastReceivedSeq;
-      const modeChanged = s.shuffle !== prev.shuffle || s.repeat !== prev.repeat;
-      if (seqChanged || modeChanged) {
-        p2pRef.current.send({
+      if (connected.size === 0) return;
+      if (state.name !== prev.name) send(hello(state.name));
+      if (!applyingRemote && state.playback.seq !== prev.playback.seq) {
+        send({
           type: "ctrl",
-          action: s.playback.playing ? "play" : "pause",
-          trackId: s.playback.trackId,
-          position: s.playback.position,
-          at: s.playback.at,
-          seq: s.playback.seq,
-          shuffle: s.shuffle,
-          repeat: s.repeat,
+          action: state.playback.playing ? "play" : "pause",
+          trackId: state.playback.trackId,
+          position: state.playback.position,
+          at: state.playback.at,
+          startAt: state.playback.startAt,
+          seq: state.playback.seq,
+          shuffle: state.shuffle,
+          repeat: state.repeat,
         } satisfies WireMsg);
       }
-      if (s.tracks !== prev.tracks) {
-        const added = s.tracks.filter(
-          (t) => t.ownerId === s.selfId && t.ready >= 1 && !prev.tracks.some((p) => p.id === t.id),
+      if (state.tracks !== prev.tracks && state.tracks.length > prev.tracks.length) {
+        const previousIds = new Set(prev.tracks.map((track) => track.id));
+        const added = state.tracks.filter(
+          (track) => track.ownerId === selfId && blobs.has(track.id) && !previousIds.has(track.id),
         );
         if (added.length) {
-          void transferRef.current?.offerFiles(added);
+          for (const peerId of connected) transfer.offerFiles(added, peerId);
         }
       }
+      if (state.playback.seq !== prev.playback.seq || state.readyTrackId !== prev.readyTrackId) {
+        updateReadiness();
+      }
     });
-    return unsub;
-  }, []);
+
+    const timer = setInterval(() => {
+      const state = useListenStore.getState();
+      if (openPeers.current.size === 0 || clockPeer(state, selfId, openPeers.current) !== selfId)
+        return;
+      broadcast(snapshot(state));
+    }, 1000);
+
+    return () => {
+      clearInterval(timer);
+      unsubscribe();
+      offMessage();
+      offAudio();
+      offMedia();
+      transfer.close();
+      transferRef.current = null;
+      openPeers.current.clear();
+      knownPeers.current.clear();
+      readyPeers.current.clear();
+      refreshRoom.current = null;
+      meshSend = null;
+      setEngineAuthority(true);
+      if (useMediaMonitor.getState().sharedRoom === room) stopSharingMedia();
+      setAudioTrack(null);
+      clearIncomingMedia();
+    };
+  }, [selfId, room, send, sendDirect, onMessage, onAudio, setAudioTrack, broadcast]);
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      if (!isAuthority(p2p.selfId, p2p.peers)) return;
-      if (p2p.peers.length === 0) return;
-      const s = useListenStore.getState();
-      const livePos = engine.getCurrentTime() ?? s.playback.position;
-      p2p.broadcast({
-        type: "sync",
-        trackId: s.playback.trackId,
-        playing: s.playback.playing,
-        position: livePos,
-        at: getSyncedNow(),
-        seq: s.playback.seq,
-        shuffle: s.shuffle,
-        repeat: s.repeat,
-      } satisfies WireMsg);
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [p2p, p2p.peers, p2p.selfId, p2p.broadcast]);
+    if (joined) return;
+    const timer = setTimeout(() => useListenStore.getState().setMesh(0, true), 10_000);
+    return () => clearTimeout(timer);
+  }, [joined]);
+
+  useEffect(() => {
+    const previous = openPeers.current;
+    const connected = new Set(peers.filter((peer) => peer.channelOpen).map((peer) => peer.id));
+    const roster = new Set(peers.map((peer) => peer.id));
+    const hasNewcomer = [...connected].some((id) => !previous.has(id));
+    startLeadMs.current = Math.min(
+      2500,
+      Math.max(700, ...peers.map((p) => (p.rttMs ?? 0) * 2 + 300)),
+    );
+    openPeers.current = connected;
+    const previousRoster = knownPeers.current;
+    knownPeers.current = roster;
+    const store = useListenStore.getState();
+    const authority = clockPeer(store, selfId, connected) === selfId;
+    setEngineAuthority(authority);
+
+    for (const id of previous) {
+      if (!connected.has(id)) {
+        transferRef.current?.resetPeer(id);
+        readyPeers.current.delete(id);
+        setPeerMediaSharing(id, false);
+      }
+    }
+    for (const id of previousRoster) {
+      if (roster.has(id)) continue;
+      store.forgetPeer(id);
+      forgetIncomingMedia(id);
+    }
+
+    if (authority && (hasNewcomer || connected.size === 0)) {
+      store.holdRoomPlayback(engine.getCurrentTime() ?? undefined);
+    }
+    if (store.meshConnected !== connected.size || (joined && store.meshFailed)) {
+      store.setMesh(connected.size, false);
+    }
+
+    const latest = useListenStore.getState();
+    const tracks = latest.tracks.filter((track) => blobs.has(track.id));
+    for (const id of connected) {
+      if (previous.has(id)) continue;
+      send(hello(latest.name), id);
+      if (useMediaMonitor.getState().sharedRoom === room) {
+        send({ type: "media-share", sharing: true } satisfies WireMsg, id);
+      }
+      transferRef.current?.offerFiles(tracks, id);
+      if (latest.playback.trackId && authority) {
+        send(snapshot(latest), id);
+      }
+      refreshRoom.current?.(id);
+    }
+    refreshRoom.current?.();
+  }, [peers, joined, selfId, room, send]);
 }
 
 export function sendChat(text: string) {
@@ -264,7 +365,13 @@ export function sendChat(text: string) {
     at: getSyncedNow(),
   };
   state.addChat(line);
-  meshSend?.({ type: "chat", id: line.id, text: trimmed, name: state.name, at: line.at } satisfies WireMsg);
+  meshSend?.({
+    type: "chat",
+    id: line.id,
+    text: trimmed,
+    name: state.name,
+    at: line.at,
+  } satisfies WireMsg);
 }
 
 export function removeTrackEverywhere(trackId: string) {

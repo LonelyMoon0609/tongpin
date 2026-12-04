@@ -2,169 +2,184 @@ import { blobs } from "./blobs";
 import { arrayBufferToBase64, base64ToBytes } from "./media";
 import { useListenStore } from "./store";
 import type { Track, WireMsg } from "./types";
-import { mimeFromName } from "./types";
 
 const CHUNK = 16 * 1024;
+const HEADER = Uint32Array.BYTES_PER_ELEMENT;
+const PROGRESS_INTERVAL_MS = 250;
 
 type Incoming = {
+  trackId: string;
   mime: string;
-  total: number;
-  parts: (Uint8Array | undefined)[];
-  received: number;
+  size: number;
+  parts: Uint8Array<ArrayBuffer>[];
+  progressAt: number;
+};
+
+type Outgoing = {
+  pending: Map<string, Track>;
+  sent: Set<string>;
+  running: boolean;
 };
 
 export class TransferBus {
   private incoming = new Map<string, Incoming>();
-  private sent = new Set<string>();
-  private sending = false;
-  private queue: Array<() => Promise<void>> = [];
+  private outgoing = new Map<string, Outgoing>();
+  private binaryPeers = new Set<string>();
 
   constructor(
-    private sendDirect: (msg: WireMsg, peerId?: string) => Promise<boolean>,
-    private sendMeta: (msg: WireMsg, peerId?: string) => void,
-    private selfId: string,
+    private sendDirect: (msg: WireMsg | ArrayBuffer, peerId: string) => Promise<boolean>,
+    private sendMeta: (msg: WireMsg, peerId: string) => void,
   ) {}
 
-  key(peerId: string, trackId: string) {
-    return `${peerId}:${trackId}`;
+  useBinary(peerId: string) {
+    this.binaryPeers.add(peerId);
   }
 
-  async offerFiles(tracks: Track[], peerId?: string) {
+  resetPeer(peerId: string) {
+    this.incoming.delete(peerId);
+    this.outgoing.delete(peerId);
+  }
+
+  close() {
+    this.incoming.clear();
+    this.outgoing.clear();
+    this.binaryPeers.clear();
+  }
+
+  offerFiles(tracks: Track[], peerId: string) {
+    let job = this.outgoing.get(peerId);
+    if (!job) {
+      job = { pending: new Map(), sent: new Set(), running: false };
+      this.outgoing.set(peerId, job);
+    }
     for (const track of tracks) {
-      if (track.kind === "demo") {
-        this.sendMeta({ type: "track", track: { ...track, ready: 0 } }, peerId);
-        continue;
-      }
-      const entry = blobs.get(track.id);
-      if (!entry?.file && !entry?.url) continue;
+      if (job.sent.has(track.id)) continue;
+      job.sent.add(track.id);
       this.sendMeta({ type: "track", track: { ...track, ready: 0 } }, peerId);
-      const targets = peerId ? [peerId] : [undefined];
-      for (const to of targets) {
-        const k = this.key(to ?? "*", track.id);
-        if (this.sent.has(k)) continue;
-        this.sent.add(k);
-        this.enqueue(async () => {
-          const ok = await this.pushFile(track, entry, to);
-          if (!ok) {
-            // DataChannel was not open yet or closed mid-transfer; allow retry when open
-            this.sent.delete(k);
-          }
-        });
+      if (track.kind === "file" && blobs.get(track.id)?.file?.size) {
+        job.pending.set(track.id, track);
       }
     }
+    void this.drain(peerId, job);
   }
 
-  private enqueue(job: () => Promise<void>) {
-    this.queue.push(job);
-    void this.drain();
+  private async drain(peerId: string, job: Outgoing) {
+    if (job.running) return;
+    job.running = true;
+    while (this.outgoing.get(peerId) === job && job.pending.size) {
+      const activeId = useListenStore.getState().playback.trackId;
+      const track = (activeId && job.pending.get(activeId)) || job.pending.values().next().value;
+      if (!track) break;
+      job.pending.delete(track.id);
+      try {
+        if (await this.pushFile(track, peerId, job)) continue;
+      } catch {
+        // A local file may become unreadable after it was queued.
+      }
+      job.sent.delete(track.id);
+    }
+    job.running = false;
   }
 
-  private async drain() {
-    if (this.sending) return;
-    this.sending = true;
-    while (this.queue.length > 0) {
-      const job = this.queue.shift();
-      if (job) {
-        try {
-          await job();
-        } catch {
-          /* drop a failed transfer; peer can re-request when channel opens */
+  private async pushFile(track: Track, peerId: string, job: Outgoing): Promise<boolean> {
+    const entry = blobs.get(track.id);
+    const file = entry?.file;
+    if (!entry || !file?.size) return false;
+
+    const total = Math.ceil(file.size / CHUNK);
+    if (
+      !(await this.sendDirect(
+        {
+          type: "file-start",
+          trackId: track.id,
+          size: file.size,
+          mime: entry.mime,
+          total,
+        },
+        peerId,
+      ))
+    )
+      return false;
+
+    for (let index = 0; index < total; index += 1) {
+      const bytes = await file.slice(index * CHUNK, (index + 1) * CHUNK).arrayBuffer();
+      if (this.outgoing.get(peerId) !== job || blobs.get(track.id) !== entry) return false;
+      if (this.binaryPeers.has(peerId)) {
+        const packet = new ArrayBuffer(HEADER + bytes.byteLength);
+        new DataView(packet).setUint32(0, index);
+        new Uint8Array(packet, HEADER).set(new Uint8Array(bytes));
+        if (!(await this.sendDirect(packet, peerId))) return false;
+      } else {
+        const data = arrayBufferToBase64(bytes);
+        if (
+          !(await this.sendDirect({ type: "file-chunk", trackId: track.id, index, data }, peerId))
+        ) {
+          return false;
         }
       }
     }
-    this.sending = false;
-  }
-
-  private async pushFile(
-    track: Track,
-    entry: NonNullable<ReturnType<typeof blobs.get>>,
-    peerId?: string,
-  ): Promise<boolean> {
-    const file = entry.file ?? (await urlToFile(entry.url, track.title, entry.mime));
-    const total = Math.max(1, Math.ceil(file.size / CHUNK));
-    const started = await this.sendDirect(
-      {
-        type: "file-start",
-        trackId: track.id,
-        size: file.size,
-        mime: entry.mime || mimeFromName(file.name, track.mime),
-        total,
-      },
-      peerId,
-    );
-    if (!started) return false;
-
-    for (let i = 0; i < total; i += 1) {
-      const slice = file.slice(i * CHUNK, (i + 1) * CHUNK);
-      const buf = await slice.arrayBuffer();
-      const ok = await this.sendDirect(
-        { type: "file-chunk", trackId: track.id, index: i, data: arrayBufferToBase64(buf) },
-        peerId,
-      );
-      if (!ok) return false;
-      if (i % 8 === 7) await yieldTick();
-    }
+    if (this.outgoing.get(peerId) !== job) return false;
     return this.sendDirect({ type: "file-end", trackId: track.id }, peerId);
   }
 
-  onMessage(msg: WireMsg) {
-    if (msg.type === "file-start") {
-      // Skip if we already restored this track from IndexedDB
-      if (blobs.has(msg.trackId)) {
-        useListenStore.getState().setReady(msg.trackId, 1);
+  onMessage(peerId: string, msg: WireMsg | ArrayBuffer) {
+    const store = useListenStore.getState();
+    if (!(msg instanceof ArrayBuffer) && msg.type === "file-start") {
+      this.incoming.delete(peerId);
+      const track = store.tracks.find((t) => t.id === msg.trackId);
+      if (
+        !track ||
+        blobs.has(msg.trackId) ||
+        !Number.isSafeInteger(msg.size) ||
+        msg.size <= 0 ||
+        msg.size !== track.size ||
+        msg.total !== Math.ceil(msg.size / CHUNK)
+      )
         return;
-      }
-      this.incoming.set(msg.trackId, {
+      this.incoming.set(peerId, {
+        trackId: msg.trackId,
         mime: msg.mime,
-        total: msg.total,
-        parts: new Array(msg.total),
-        received: 0,
+        size: msg.size,
+        parts: [],
+        progressAt: performance.now(),
       });
-      useListenStore.getState().setReady(msg.trackId, 0.01);
+      store.setReady(msg.trackId, 0.01);
       return;
     }
-    if (msg.type === "file-chunk") {
-      if (blobs.has(msg.trackId)) return;
-      let rec = this.incoming.get(msg.trackId);
-      if (!rec) {
-        rec = { mime: "audio/mpeg", total: msg.index + 1, parts: [], received: 0 };
-        this.incoming.set(msg.trackId, rec);
-      }
-      if (!rec.parts[msg.index]) {
-        rec.parts[msg.index] = base64ToBytes(msg.data);
-        rec.received += 1;
-      }
-      const progress = rec.total > 0 ? rec.received / rec.total : 0;
-      useListenStore.getState().setReady(msg.trackId, Math.min(0.99, progress));
-      if (rec.received >= rec.total) this.finish(msg.trackId, rec);
+
+    const rec = this.incoming.get(peerId);
+    if (!rec) return;
+    if (blobs.has(rec.trackId) || !store.tracks.some((t) => t.id === rec.trackId)) {
+      this.incoming.delete(peerId);
       return;
     }
-    if (msg.type === "file-end") {
-      const rec = this.incoming.get(msg.trackId);
-      if (rec) this.finish(msg.trackId, rec);
+    if (msg instanceof ArrayBuffer) {
+      if (msg.byteLength < HEADER || msg.byteLength > HEADER + CHUNK) return;
+      this.append(rec, new DataView(msg).getUint32(0), new Uint8Array(msg, HEADER));
+    } else if (msg.type === "file-chunk" && msg.trackId === rec.trackId) {
+      if (msg.index !== rec.parts.length || msg.data.length > Math.ceil(CHUNK / 3) * 4) return;
+      try {
+        this.append(rec, msg.index, base64ToBytes(msg.data));
+      } catch {
+        this.incoming.delete(peerId);
+      }
+    } else if (msg.type === "file-end" && msg.trackId === rec.trackId) {
+      this.incoming.delete(peerId);
+      if (rec.parts.length === Math.ceil(rec.size / CHUNK)) {
+        store.completeRemoteFile(rec.trackId, rec.parts, rec.mime);
+      }
     }
   }
 
-  private finish(trackId: string, rec: Incoming) {
-    if (rec.received < rec.total || rec.parts.some((p) => !p)) return;
-    const parts = rec.parts.filter((p): p is Uint8Array => !!p);
-    if (parts.length !== rec.total) return;
-    const buffers: ArrayBuffer[] = parts.map((p) => {
-      const copy = new Uint8Array(p.byteLength);
-      copy.set(p);
-      return copy.buffer;
-    });
-    useListenStore.getState().completeRemoteFile(trackId, buffers, rec.mime);
-    this.incoming.delete(trackId);
+  private append(rec: Incoming, index: number, bytes: Uint8Array<ArrayBuffer>) {
+    const expected = Math.min(CHUNK, rec.size - index * CHUNK);
+    if (index !== rec.parts.length || expected <= 0 || bytes.byteLength !== expected) return;
+    rec.parts.push(bytes);
+    const now = performance.now();
+    if (now - rec.progressAt < PROGRESS_INTERVAL_MS) return;
+    rec.progressAt = now;
+    useListenStore
+      .getState()
+      .setReady(rec.trackId, Math.min(0.99, (rec.parts.length * CHUNK) / rec.size));
   }
-}
-
-async function urlToFile(url: string, name: string, mime: string): Promise<File> {
-  const res = await fetch(url);
-  const blob = await res.blob();
-  return new File([blob], name, { type: mime });
-}
-
-function yieldTick() {
-  return new Promise<void>((r) => setTimeout(r, 0));
 }

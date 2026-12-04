@@ -73,51 +73,55 @@ export function WorldClock({ compact = false }: { compact?: boolean }) {
   return (
     <section
       className={cn(
-        "glass w-full max-w-sm rounded-[28px] px-5 text-center",
-        compact ? "mt-2 py-2.5" : "mt-2 py-3 sm:py-4 lg:py-3",
+        "glass w-full max-w-sm rounded-[28px] px-5 text-center lg:grid lg:max-w-md lg:grid-cols-[auto_minmax(0,1fr)] lg:items-center lg:gap-5 lg:rounded-xl lg:px-4 lg:py-2",
+        compact ? "mt-2 py-2.5" : "mt-2 py-3 sm:py-4",
       )}
       aria-label="世界时钟"
     >
-      <p
-        suppressHydrationWarning
-        className={cn(
-          "font-mono tabular-nums tracking-widest text-foreground",
-          compact ? "text-2xl" : "text-3xl lg:text-[1.85rem]",
-        )}
-      >
-        {clock.hour}
-        <span className="clock-colon mx-0.5 text-muted-foreground">:</span>
-        {clock.minute}
-        <span className="clock-colon mx-0.5 text-muted-foreground">:</span>
-        {clock.second}
-      </p>
-      <p suppressHydrationWarning className="mt-1.5 text-xs tracking-wide text-muted-foreground">
-        {clock.offset} · {clock.dateLabel}
-      </p>
-      <div className="mt-3 text-left">
-        <Select value={timezone} onValueChange={onTimezone}>
-          <SelectTrigger className="h-10 lg:h-9" aria-label="选择时区">
-            <Globe className="size-3.5 shrink-0 text-muted-foreground" />
-            <span className="min-w-0 flex-1 truncate text-left">
-              {selected?.city}
-              <span className="ml-2 font-mono text-xs text-muted-foreground">{selectedOffset}</span>
-            </span>
-          </SelectTrigger>
-          <SelectContent>
-            {TIMEZONES.map((tz) => (
-              <SelectItem key={tz.id} value={tz.id}>
-                <span className="flex min-w-0 items-center gap-2">
-                  <span className="truncate">{tz.city}</span>
-                  <span className="font-mono text-xs text-muted-foreground">
-                    {offsets[tz.id] ?? ""}
-                  </span>
-                </span>
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+      <div className="contents lg:block lg:text-left">
+        <p
+          suppressHydrationWarning
+          className={cn(
+            "font-mono tabular-nums tracking-widest text-foreground lg:text-2xl",
+            compact ? "text-2xl" : "text-3xl",
+          )}
+        >
+          {clock.hour}
+          <span className="clock-colon mx-0.5 text-muted-foreground">:</span>
+          {clock.minute}
+          <span className="clock-colon mx-0.5 text-muted-foreground">:</span>
+          {clock.second}
+        </p>
+        <p suppressHydrationWarning className="mt-1.5 text-xs tracking-wide text-muted-foreground lg:mt-0.5">
+          {clock.offset} · {clock.dateLabel}
+        </p>
       </div>
-      <p className="mt-2 text-xs text-muted-foreground">{syncLabel}</p>
+      <div className="contents lg:block lg:min-w-0">
+        <div className="mt-3 text-left lg:mt-0">
+          <Select value={timezone} onValueChange={onTimezone}>
+            <SelectTrigger className="h-11 lg:h-8" aria-label="选择时区">
+              <Globe className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="min-w-0 flex-1 truncate text-left">
+                {selected?.city}
+                <span className="ml-2 font-mono text-xs text-muted-foreground">{selectedOffset}</span>
+              </span>
+            </SelectTrigger>
+            <SelectContent>
+              {TIMEZONES.map((tz) => (
+                <SelectItem key={tz.id} value={tz.id}>
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span className="truncate">{tz.city}</span>
+                    <span className="font-mono text-xs text-muted-foreground">
+                      {offsets[tz.id] ?? ""}
+                    </span>
+                  </span>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <p className="mt-2 text-xs text-muted-foreground lg:mt-1">{syncLabel}</p>
+      </div>
     </section>
   );
 }

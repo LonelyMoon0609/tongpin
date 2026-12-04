@@ -79,8 +79,8 @@ const STALL_MS = 10_000;
 const MAX_RECOVERY_ATTEMPTS = 3;
 const SIGNAL_RETRY_DELAYS_MS = [250, 750];
 
-const DC_LOW_WATER = 64 * 1024;
-const DC_HIGH_WATER = 256 * 1024;
+const DC_LOW_WATER = 32 * 1024;
+const DC_HIGH_WATER = 128 * 1024;
 const MAX_RELAY_BYTES = 4096;
 
 export function defaultIceServers(): RTCIceServer[] {
@@ -153,24 +153,17 @@ function isFileTransferPayload(data: unknown): boolean {
   return type === "file-start" || type === "file-chunk" || type === "file-end";
 }
 
-function waitForChannelDrain(channel: RTCDataChannel): Promise<boolean> {
-  if (channel.readyState !== "open") return Promise.resolve(false);
-  if (channel.bufferedAmount <= DC_HIGH_WATER) return Promise.resolve(true);
+function waitForChannelDrain(channel: RTCDataChannel): Promise<void> {
   return new Promise((resolve) => {
-    let settled = false;
-    const finish = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
+    const finish = () => {
       clearTimeout(timer);
-      channel.removeEventListener("bufferedamountlow", onLow);
-      channel.removeEventListener("close", onClose);
-      resolve(ok);
+      channel.removeEventListener("bufferedamountlow", finish);
+      channel.removeEventListener("close", finish);
+      resolve();
     };
-    const onLow = () => finish(channel.readyState === "open");
-    const onClose = () => finish(false);
-    const timer = setTimeout(() => finish(channel.readyState === "open"), 2500);
-    channel.addEventListener("bufferedamountlow", onLow);
-    channel.addEventListener("close", onClose);
+    const timer = setTimeout(finish, 1000);
+    channel.addEventListener("bufferedamountlow", finish);
+    channel.addEventListener("close", finish);
   });
 }
 
@@ -236,10 +229,9 @@ export class P2PRoom {
 
   private pushAudio(): void {
     for (const slot of this.peers.values()) {
-      for (const t of slot.pc.getTransceivers()) {
-        if (t.receiver.track.kind === "audio" || t.sender.track?.kind === "audio") {
-          void t.sender.replaceTrack(this.localAudio);
-        }
+      const audio = slot.pc.getTransceivers().find((t) => t.receiver.track.kind === "audio");
+      if (audio && audio.sender.track !== this.localAudio) {
+        void audio.sender.replaceTrack(this.localAudio).catch(() => {});
       }
     }
   }
@@ -265,42 +257,38 @@ export class P2PRoom {
   send(data: unknown, peerId?: string): void {
     const wire = JSON.stringify({ t: "d", d: data });
     const targets = peerId ? [this.peers.get(peerId)] : [...this.peers.values()];
-    let viaDc = false;
     for (const slot of targets) {
       if (slot?.reliable?.readyState === "open") {
         try {
           slot.reliable.send(wire);
-          viaDc = true;
+          continue;
         } catch {
           /* channel buffer full or closing */
         }
       }
+      if (slot) void this.relayData(data, slot.info.id);
     }
-    if (!viaDc && !isFileTransferPayload(data)) void this.relayData(data, peerId);
   }
 
   /**
    * Send bulk binary/chunk payloads strictly over open RTCDataChannels with
    * backpressure control. Never falls back to database signaling relay.
    */
-  async sendDirect(data: unknown, peerId?: string): Promise<boolean> {
+  async sendDirect(data: unknown, peerId: string): Promise<boolean> {
     if (this.closed) return false;
-    const wire = JSON.stringify({ t: "d", d: data });
-    const targets = peerId ? [this.peers.get(peerId)] : [...this.peers.values()];
-    let sentAny = false;
-    for (const slot of targets) {
-      const ch = slot?.reliable;
-      if (!ch || ch.readyState !== "open") continue;
-      const ready = await waitForChannelDrain(ch);
-      if (!ready || ch.readyState !== "open") continue;
-      try {
-        ch.send(wire);
-        sentAny = true;
-      } catch {
-        return false;
-      }
+    const ch = this.peers.get(peerId)?.reliable;
+    if (!ch) return false;
+    while (ch.readyState === "open" && ch.bufferedAmount > DC_HIGH_WATER) {
+      await waitForChannelDrain(ch);
     }
-    return sentAny;
+    if (ch.readyState !== "open") return false;
+    try {
+      if (data instanceof ArrayBuffer) ch.send(data);
+      else ch.send(JSON.stringify({ t: "d", d: data }));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   peerList(): PeerInfo[] {
@@ -427,19 +415,16 @@ export class P2PRoom {
         this.schedulePoll(FAST_POLL_MS);
       }
     };
-    pc.onnegotiationneeded = () => {
-      void this.makeOffer(slot, peerId);
-    };
     pc.ondatachannel = (e) => this.attachChannel(slot, e.channel);
     pc.ontrack = (ev) => {
       if (ev.track.kind !== "audio") return;
       const stream = ev.streams[0] ?? new MediaStream([ev.track]);
       this.opts.onAudio?.(peerId, stream);
     };
-    pc.addTransceiver("audio", { direction: "sendrecv" });
-    if (this.localAudio) this.pushAudio();
-
     if (initiator) {
+      pc.addTransceiver("audio", { direction: "sendrecv" });
+      if (this.localAudio) this.pushAudio();
+      pc.onnegotiationneeded = () => void this.makeOffer(slot, peerId);
       this.attachChannel(
         slot,
         pc.createDataChannel("state", { ordered: false, maxRetransmits: 0 }),
@@ -468,6 +453,7 @@ export class P2PRoom {
   }
 
   private attachChannel(slot: PeerSlot, channel: RTCDataChannel): void {
+    channel.binaryType = "arraybuffer";
     if (channel.label === "state") {
       slot.state = channel;
     } else {
@@ -478,13 +464,15 @@ export class P2PRoom {
         /* older browsers */
       }
     }
-    channel.onopen = () => {
+    const onOpen = () => {
       slot.lastProgressAt = Date.now();
       if (channel.label === "reliable") {
         slot.info.channelOpen = true;
         this.emitPeers();
       }
     };
+    channel.onopen = onOpen;
+    if (channel.readyState === "open") onOpen();
     channel.onclose = () => {
       if (channel.label === "reliable") {
         slot.info.channelOpen = false;
@@ -492,6 +480,10 @@ export class P2PRoom {
       }
     };
     channel.onmessage = (e) => {
+      if (e.data instanceof ArrayBuffer && channel.label === "reliable") {
+        this.opts.onMessage?.(slot.info.id, e.data, "reliable");
+        return;
+      }
       let msg: { t: string; d?: unknown };
       try {
         msg = JSON.parse(e.data as string) as { t: string; d?: unknown };
@@ -573,6 +565,13 @@ export class P2PRoom {
         await this.flushPendingCandidates(slot);
         if (this.closed) return;
         if (kind === "offer") {
+          // Use the transceiver created by the remote offer. The answerer must
+          // enable sending too, even if nobody is sharing audio at room entry.
+          const audio = slot.pc.getTransceivers().find((t) => t.receiver.track.kind === "audio");
+          if (audio) {
+            audio.direction = "sendrecv";
+            if (this.localAudio) this.pushAudio();
+          }
           const answer = await slot.pc.createAnswer();
           if (this.closed) return;
           await slot.pc.setLocalDescription(answer);

@@ -1,11 +1,11 @@
 import { useNavigate } from "@tanstack/react-router";
 import {
-  AudioLines,
   Check,
   Copy,
   FolderOpen,
   ImagePlus,
   Link2,
+  ListMusic,
   LogOut,
   PanelRightClose,
   PanelRightOpen,
@@ -24,7 +24,7 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { toast } from "sonner";
 import { Drawer } from "vaul";
 import { Button } from "@/components/ui/button";
@@ -43,6 +43,7 @@ import { ParticleRing } from "./particle-ring";
 import { CamelotWheel } from "./camelot-wheel";
 import { Waveform } from "./waveform";
 import { WorldClock } from "./world-clock";
+import { MediaMonitorDialog } from "./media-monitor-dialog";
 import {
   acceptAttr,
   fileAllowed,
@@ -70,7 +71,6 @@ import {
 } from "@/lib/listen/analysis";
 import { applySceneBackground } from "@/lib/listen/lens";
 import { formatBytes, formatTime, loadSavedName, makeRoomCode, parseRoomInput } from "@/lib/listen/media";
-import { micEnabled, onMicChange, startMic, stopMic } from "@/lib/listen/mic";
 import { RoomMesh, removeTrackEverywhere, sendChat } from "@/lib/listen/session";
 import { useListenStore } from "@/lib/listen/store";
 import { formatAudioFormat, getCoverUrl, hydrateTags } from "@/lib/listen/tags";
@@ -175,6 +175,7 @@ export function ListenApp({ initialRoom }: { initialRoom?: string }) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
@@ -185,7 +186,8 @@ export function ListenApp({ initialRoom }: { initialRoom?: string }) {
         else void openFiles();
         return;
       }
-      if (e.code === "Space") {
+      if (e.code === "Space" && !target?.closest("button, a, [role=button], [role=tab]")) {
+        if (s.tracks.length === 0) return;
         e.preventDefault();
         s.toggle();
       } else if (e.code === "ArrowRight") s.seek(s.playback.position + 5);
@@ -338,6 +340,8 @@ function Shell({
   const tracks = useListenStore((s) => s.tracks);
   const playback = useListenStore((s) => s.playback);
   const current = tracks.find((t) => t.id === playback.trackId);
+  const [desktop, setDesktop] = useState(false);
+  const visualizerRegion = useRef<HTMLDivElement>(null);
   const [playlistOpen, setPlaylistOpen] = useState(false);
   const [playlistDocked, setPlaylistDocked] = useState(false);
   const [playlistMotion, setPlaylistMotion] = useState(false);
@@ -345,6 +349,17 @@ function Shell({
   const createdHere = useListenStore((s) => s.createdHere);
   const [inviteOpen, setInviteOpen] = useState(createdHere);
   const [joinOpen, setJoinOpen] = useState(false);
+
+  useEffect(() => {
+    const media = window.matchMedia("(min-width: 64rem)");
+    const update = () => {
+      setDesktop(media.matches);
+      if (media.matches) setPlaylistOpen(false);
+    };
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
 
   useEffect(() => {
     try {
@@ -358,11 +373,17 @@ function Shell({
     return () => window.cancelAnimationFrame(id);
   }, []);
 
-  const notifyLayoutTransition = () => {
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("tongpin-layout-transition"));
-    }
-  };
+  const notifyLayoutTransition = useCallback(() => {
+    window.dispatchEvent(new CustomEvent("tongpin-layout-transition"));
+  }, []);
+
+  useEffect(() => {
+    const region = visualizerRegion.current;
+    if (!desktop || !region) return;
+    const observer = new ResizeObserver(notifyLayoutTransition);
+    observer.observe(region);
+    return () => observer.disconnect();
+  }, [desktop, notifyLayoutTransition]);
 
   const setDocked = (next: boolean) => {
     notifyLayoutTransition();
@@ -372,15 +393,6 @@ function Shell({
     } catch {
       /* ignore */
     }
-  };
-
-  const togglePlaylist = () => {
-    notifyLayoutTransition();
-    if (typeof window !== "undefined" && window.matchMedia("(min-width: 1024px)").matches) {
-      setDocked(!playlistDocked);
-      return;
-    }
-    setPlaylistOpen(true);
   };
 
   return (
@@ -395,7 +407,7 @@ function Shell({
         playlistDocked={playlistDocked}
         onInvite={() => setInviteOpen(true)}
         onJoin={() => setJoinOpen(true)}
-        onPlaylist={togglePlaylist}
+        onPlaylist={() => setDocked(!playlistDocked)}
         onScale={() => setScaleOpen(true)}
         onLeave={leaveRoom}
         createRoom={() => {
@@ -406,7 +418,7 @@ function Shell({
 
       <main className="flex min-h-0 flex-1 flex-col items-center py-4 lg:row-start-2 lg:overflow-hidden lg:py-0">
         <div className="stagger-in flex min-h-0 w-full max-w-lg flex-1 flex-col items-center">
-          <div className="flex min-h-0 w-full flex-1 items-center justify-center">
+          <div ref={visualizerRegion} className="flex min-h-0 w-full flex-1 items-center justify-center lg:pt-4">
             <ParticleRing
               seed={current?.seed ?? 1}
               playing={playback.playing && !!current}
@@ -415,18 +427,21 @@ function Shell({
           </div>
           <div className="mt-auto flex w-full shrink-0 flex-col items-center pb-1 lg:pb-1">
             {current ? (
-              <div className="mb-2 w-full px-2 text-center">
+              <div className="mb-2 w-full px-2 text-center lg:mb-1">
                 {current.hasCover && getCoverUrl(current.id) ? (
                   <img
                     src={getCoverUrl(current.id)}
                     alt=""
-                    className="mx-auto mb-2 size-16 rounded-2xl object-cover shadow-[0_8px_24px_-12px_rgba(0,0,0,0.55)]"
+                    className="mx-auto mb-2 size-16 rounded-2xl object-cover shadow-[0_8px_24px_-12px_rgba(0,0,0,0.55)] lg:hidden"
                   />
                 ) : null}
-                <h1 className="w-full truncate font-serif text-2xl leading-tight tracking-tight sm:text-3xl">
+                <h1
+                  className="w-full truncate font-serif text-2xl leading-tight tracking-tight sm:text-3xl"
+                  title={current.title}
+                >
                   {current.title}
                 </h1>
-                <p className="mt-1 text-sm text-muted-foreground">
+                <p className="mt-1 text-sm text-muted-foreground lg:truncate">
                   {current.artist}
                   {current.album ? ` · ${current.album}` : ""}
                 </p>
@@ -435,12 +450,7 @@ function Shell({
                     {[current.year, current.genre].filter(Boolean).join(" · ")}
                   </p>
                 ) : null}
-                <AnalysisLine id={current.id} className="mt-1.5" />
-                {formatAudioFormat(current) ? (
-                  <p className="mt-1 font-mono text-xs tabular-nums tracking-wide text-muted-foreground">
-                    {formatAudioFormat(current)}
-                  </p>
-                ) : null}
+                <AnalysisLine id={current.id} audioFormat={formatAudioFormat(current)} />
               </div>
             ) : null}
             <WorldClock compact={!!current} />
@@ -452,18 +462,9 @@ function Shell({
                     <Upload />
                     选择歌曲
                   </Button>
-                  <Button variant="secondary" onClick={openFolder}>
+                  <Button variant="secondary" className="hidden lg:inline-flex" onClick={openFolder}>
                     <FolderOpen />
                     文件夹
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    onClick={() => {
-                      const t = useListenStore.getState().ensureDemo();
-                      useListenStore.getState().select(t.id);
-                    }}
-                  >
-                    先听一段
                   </Button>
                 </div>
                 <DesktopHint />
@@ -480,8 +481,8 @@ function Shell({
         </div>
       </aside>
 
-      <div className="sticky bottom-0 z-10 pt-2 lg:static lg:col-span-2 lg:row-start-3 lg:min-h-0 lg:pt-0">
-        <Transport openFiles={openFiles} />
+      <div className="sticky bottom-[env(safe-area-inset-bottom)] z-10 pt-2 lg:static lg:col-span-2 lg:row-start-3 lg:min-h-0 lg:pt-0">
+        <Transport desktop={desktop} openFiles={openFiles} onPlaylist={() => setPlaylistOpen(true)} />
       </div>
 
       <MobilePlaylist
@@ -503,7 +504,7 @@ function Shell({
           leaveRoom();
         }}
       />
-      <JoinDialog open={joinOpen} onOpenChange={setJoinOpen} onJoin={joinRoom} />
+      <JoinDialog compact={!desktop} open={joinOpen} onOpenChange={setJoinOpen} onJoin={joinRoom} />
     </div>
   );
 }
@@ -542,7 +543,7 @@ function Header({
           : "独自听";
 
   return (
-    <header className="standalone-drag flex items-center gap-2 sm:gap-3 lg:col-span-2">
+    <header className="standalone-drag flex items-center gap-1 sm:gap-3 lg:col-span-2">
       <div className="min-w-0 flex-1">
         <p
           className={cn(
@@ -553,7 +554,7 @@ function Header({
           {pairLabel}
         </p>
       </div>
-      {meshFailed ? <span className="text-xs text-destructive">连接失败</span> : null}
+      {meshFailed ? <span className="hidden text-xs text-destructive lg:inline">连接失败</span> : null}
       <Button
         variant="ghost"
         size="icon"
@@ -561,31 +562,42 @@ function Header({
         aria-label={playlistDocked ? "收起播放列表" : "展开播放列表"}
         aria-pressed={playlistDocked}
         title={playlistDocked ? "收起播放列表" : "展开播放列表"}
-        className={cn(playlistDocked && "text-accent")}
+        className={cn("hidden lg:inline-flex", playlistDocked && "text-accent")}
       >
         {playlistDocked ? <PanelRightClose /> : <PanelRightOpen />}
       </Button>
-      <VisualizerScaleButton onOpen={onScale} />
-      <WallpaperButton />
-      <MicButton />
+      <div className="hidden items-center gap-3 lg:flex">
+        <VisualizerScaleButton onOpen={onScale} />
+        <WallpaperButton />
+      </div>
+      <Button
+        variant="ghost"
+        size="icon"
+        onClick={onScale}
+        aria-label="画面设置"
+        className="lg:hidden"
+      >
+        <SlidersHorizontal />
+      </Button>
+      <MediaMonitorDialog />
       {roomCode ? (
         <>
-          <Button variant="ghost" onClick={onLeave}>
+          <Button variant="ghost" className="hidden lg:inline-flex" onClick={onLeave}>
             <LogOut />
             退出
           </Button>
           <Button variant="secondary" onClick={onInvite}>
             <Users />
             <span className="hidden font-mono tracking-[0.2em] sm:inline">{roomCode}</span>
-            <span className="sm:hidden">邀请</span>
+            <span className="sm:hidden">房间</span>
           </Button>
         </>
       ) : (
         <>
-          <Button variant="ghost" onClick={onJoin}>
+          <Button variant="ghost" className="px-3 sm:px-4" onClick={onJoin}>
             加入
           </Button>
-          <Button variant="secondary" onClick={createRoom}>
+          <Button variant="secondary" className="gap-1.5 px-3 sm:gap-2 sm:px-4" onClick={createRoom}>
             <Users />
             一起听
           </Button>
@@ -625,11 +637,15 @@ function VisualizerScaleDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-xs sm:max-w-sm">
+      <DialogContent className="lg:max-w-sm">
         <DialogHeader>
-          <DialogTitle>中间动效大小</DialogTitle>
+          <DialogTitle>
+            <span className="lg:hidden">画面设置</span>
+            <span className="hidden lg:inline">中间动效大小</span>
+          </DialogTitle>
           <DialogDescription>
-            独立调节中央光环与粒子动效的缩放比例。其他界面元素保持自适应。
+            <span className="lg:hidden">调整中央动效大小。</span>
+            <span className="hidden lg:inline">独立调节中央光环与粒子动效的缩放比例。其他界面元素保持自适应。</span>
           </DialogDescription>
         </DialogHeader>
         <div className="flex flex-col gap-4 py-2">
@@ -638,6 +654,7 @@ function VisualizerScaleDialog({
             <span className="font-mono text-sm font-semibold">{percent}%</span>
           </div>
           <Slider
+            aria-label="动效缩放"
             min={0.4}
             max={1.3}
             step={0.05}
@@ -648,6 +665,7 @@ function VisualizerScaleDialog({
             <Button
               variant={scale <= 0.65 ? "secondary" : "ghost"}
               size="sm"
+              className="max-lg:h-11"
               onClick={() => setScale(0.6)}
             >
               紧凑 60%
@@ -655,6 +673,7 @@ function VisualizerScaleDialog({
             <Button
               variant={scale >= 0.8 && scale <= 0.9 ? "secondary" : "ghost"}
               size="sm"
+              className="max-lg:h-11"
               onClick={() => setScale(0.85)}
             >
               标准 85%
@@ -662,6 +681,7 @@ function VisualizerScaleDialog({
             <Button
               variant={scale >= 1.05 ? "secondary" : "ghost"}
               size="sm"
+              className="max-lg:h-11"
               onClick={() => setScale(1.1)}
             >
               饱满 110%
@@ -670,31 +690,88 @@ function VisualizerScaleDialog({
           <Button
             variant="outline"
             size="sm"
-            className="mt-1"
+            className="mt-1 max-lg:h-11"
             onClick={() => setScale(0.85)}
           >
             恢复默认大小 (85%)
           </Button>
+          <div className="border-t border-border pt-3 lg:hidden">
+            <WallpaperButton withLabel />
+          </div>
         </div>
       </DialogContent>
     </Dialog>
   );
 }
 
-function Transport({ openFiles }: { openFiles: () => void }) {
+function PlaybackModes({ labels = false }: { labels?: boolean }) {
+  const shuffle = useListenStore((s) => s.shuffle);
+  const repeat = useListenStore((s) => s.repeat);
+  return (
+    <div className="flex items-center gap-1">
+      <IconTip label={shuffle ? "随机开" : "随机关"}>
+        <Button
+          variant="ghost"
+          size={labels ? "default" : "icon-sm"}
+          aria-label="随机播放"
+          aria-pressed={shuffle}
+          className={cn(shuffle && "text-accent")}
+          onClick={() => useListenStore.getState().toggleShuffle()}
+        >
+          <Shuffle />
+          {labels && (shuffle ? "随机播放" : "顺序播放")}
+        </Button>
+      </IconTip>
+      <IconTip label={repeatLabel(repeat)}>
+        <Button
+          variant="ghost"
+          size={labels ? "default" : "icon-sm"}
+          aria-label={repeatLabel(repeat)}
+          onClick={() => useListenStore.getState().cycleRepeat()}
+          className={cn(repeat !== "off" && "text-accent")}
+        >
+          {repeat === "one" ? <Repeat1 /> : <Repeat />}
+          {labels && repeatLabel(repeat)}
+        </Button>
+      </IconTip>
+    </div>
+  );
+}
+
+function Transport({ desktop, openFiles, onPlaylist }: {
+  desktop: boolean;
+  openFiles: () => void;
+  onPlaylist: () => void;
+}) {
   const playback = useListenStore((s) => s.playback);
   const tracks = useListenStore((s) => s.tracks);
   const current = tracks.find((t) => t.id === playback.trackId);
-  const shuffle = useListenStore((s) => s.shuffle);
-  const repeat = useListenStore((s) => s.repeat);
   const volume = useListenStore((s) => s.volume);
+  const lastVolume = useRef(0.9);
+  const [volumeOpen, setVolumeOpen] = useState(false);
   const [seeking, setSeeking] = useState<number | null>(null);
+  const cancelSeek = useCallback(() => setSeeking(null), []);
   const duration = current?.duration ?? 0;
   const pos = seeking ?? playback.position;
   const waiting = current && current.ready < 1;
+  const roomCode = useListenStore((s) => s.roomCode);
+  const waitingForRoom = !!roomCode && playback.playing && playback.startAt === null;
   const meshConnected = useListenStore((s) => s.meshConnected);
   const gapUntil = useListenStore((s) => s.gapUntil);
   const [gapLeft, setGapLeft] = useState(0);
+
+  useEffect(() => {
+    if (volume > 0) lastVolume.current = volume;
+  }, [volume]);
+
+  useEffect(() => {
+    if (desktop) setVolumeOpen(false);
+  }, [desktop]);
+
+  const toggleMute = () => {
+    if (volume > 0) lastVolume.current = volume;
+    useListenStore.getState().setVolume(volume === 0 ? lastVolume.current : 0);
+  };
 
   useEffect(() => {
     if (!gapUntil) {
@@ -708,50 +785,41 @@ function Transport({ openFiles }: { openFiles: () => void }) {
   }, [gapUntil]);
 
   return (
-    <section className="glass mt-2 rounded-[28px] px-4 py-2.5 sm:px-5 lg:mt-0 lg:py-2">
+    <section aria-label="播放器" className="glass mt-2 rounded-xl px-3 py-2.5 sm:px-5 lg:mt-0 lg:rounded-[28px] lg:py-2">
       <div className="flex items-center gap-2 sm:gap-3">
-        <span className="w-10 text-right font-mono text-[11px] tabular-nums text-muted-foreground">
+        <span className="w-10 text-right font-mono text-[11px] tabular-nums text-muted-foreground lg:pb-3">
           {formatTime(pos)}
         </span>
         <Waveform
           trackId={current?.id}
           position={pos}
           duration={duration}
-          playing={!!playback.playing && !!current}
-          disabled={!current || !!waiting}
+          playing={playback.playing && !!current && (desktop || (!waitingForRoom && !waiting))}
+          disabled={duration <= 0 || (!!waiting && meshConnected === 0)}
+          allowZoom={desktop}
           onScrub={(t) => setSeeking(t)}
+          onCancel={cancelSeek}
           onCommit={(t) => {
             useListenStore.getState().seek(t);
             setSeeking(null);
           }}
         />
-        <span className="w-10 font-mono text-[11px] tabular-nums text-muted-foreground">
-          {formatTime(duration)}
-        </span>
       </div>
-      <div className="mt-1 flex items-center justify-between gap-2">
-        <div className="flex w-24 items-center gap-1">
-          <IconTip label={shuffle ? "随机开" : "随机关"}>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              aria-pressed={shuffle}
-              className={cn(shuffle && "text-accent")}
-              onClick={() => useListenStore.getState().toggleShuffle()}
-            >
-              <Shuffle />
-            </Button>
-          </IconTip>
-          <IconTip label={repeatLabel(repeat)}>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              onClick={() => useListenStore.getState().cycleRepeat()}
-              className={cn(repeat !== "off" && "text-accent")}
-            >
-              {repeat === "one" ? <Repeat1 /> : <Repeat />}
-            </Button>
-          </IconTip>
+      <div className="mt-1 grid grid-cols-[1fr_auto_1fr] items-center gap-1 lg:flex lg:justify-between lg:gap-2">
+        <div className="justify-self-start lg:w-24">
+          <Button
+            id="mobile-playlist-toggle"
+            variant="ghost"
+            size="icon"
+            className="lg:hidden"
+            onClick={onPlaylist}
+            aria-label="打开播放列表"
+          >
+            <ListMusic />
+          </Button>
+          <div className="hidden lg:block">
+            <PlaybackModes />
+          </div>
         </div>
         <div className="flex items-center gap-1 sm:gap-2">
           <Button
@@ -765,8 +833,8 @@ function Transport({ openFiles }: { openFiles: () => void }) {
           </Button>
           <Button
             size="icon"
-            className="play-orb size-12 rounded-full"
-            aria-label={playback.playing ? "暂停" : "播放"}
+            className="play-orb size-14 rounded-full lg:size-12"
+            aria-label={!current && !desktop ? "打开音频文件" : waitingForRoom ? "取消等待" : playback.playing ? "暂停" : "播放"}
             onClick={() => {
               if (!current) {
                 openFiles();
@@ -787,7 +855,18 @@ function Transport({ openFiles }: { openFiles: () => void }) {
             <SkipForward />
           </Button>
         </div>
-        <div className="flex w-28 items-center gap-1">
+        <Button
+          variant="ghost"
+          size="icon"
+          className="justify-self-end lg:hidden"
+          aria-label="音量"
+          aria-expanded={volumeOpen}
+          aria-controls="mobile-volume"
+          onClick={() => setVolumeOpen(!volumeOpen)}
+        >
+          {volume === 0 ? <VolumeX /> : <Volume2 />}
+        </Button>
+        <div className="hidden w-28 items-center gap-1 justify-self-end lg:flex">
           <Button
             variant="ghost"
             size="icon-sm"
@@ -797,19 +876,41 @@ function Transport({ openFiles }: { openFiles: () => void }) {
             {volume === 0 ? <VolumeX /> : <Volume2 />}
           </Button>
           <Slider
+            aria-label="播放音量"
             max={1}
             step={0.01}
             value={[volume]}
             onValueChange={(v) => useListenStore.getState().setVolume(v[0] ?? 0)}
-            className="hidden sm:flex"
           />
         </div>
       </div>
+      {volumeOpen && (
+        <div id="mobile-volume" className="mt-1 flex items-center gap-3 border-t border-border lg:hidden">
+          <Button variant="ghost" size="icon" aria-label={volume === 0 ? "取消静音" : "静音"} onClick={toggleMute}>
+            {volume === 0 ? <VolumeX /> : <Volume2 />}
+          </Button>
+          <Slider
+            aria-label="播放音量"
+            className="min-h-11"
+            max={1}
+            step={0.01}
+            value={[volume]}
+            onValueChange={(v) => useListenStore.getState().setVolume(v[0] ?? 0)}
+          />
+          <span aria-hidden="true" className="min-w-10 text-right font-mono text-xs text-muted-foreground">
+            {Math.round(volume * 100)}%
+          </span>
+        </div>
+      )}
       {waiting ? (
         <p className="mt-1 text-center text-xs text-muted-foreground">
-          {meshConnected > 0 && (current.ready || 0) <= 0.01
-            ? "跟听中 · 正在接收高清音频文件"
-            : `正在传送音频 ${Math.round((current.ready || 0) * 100)}%`}
+          {meshConnected === 0 ? "等待对方重新连接" : current.ready === 0
+            ? "正在等待音频"
+            : `正在接收原始音频 ${Math.round(current.ready * 100)}%`}
+        </p>
+      ) : waitingForRoom ? (
+        <p className="mt-1 text-center text-xs text-muted-foreground" role="status">
+          {meshConnected === 0 ? "等待对方加入" : "等待双方就绪后同时播放"}
         </p>
       ) : gapLeft > 0 ? (
         <p className="mt-1 text-center font-mono text-xs tabular-nums text-muted-foreground">
@@ -826,44 +927,48 @@ function PlaylistPanel({
   openFiles,
   openFolder,
   onCollapse,
+  onTrackSelect,
 }: {
   openFiles: () => void;
   openFolder: () => void;
   onCollapse?: () => void;
+  onTrackSelect?: () => void;
 }) {
   const tracks = useListenStore((s) => s.tracks);
   const playback = useListenStore((s) => s.playback);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col rounded-[28px] glass p-3">
-      <div className="flex items-center justify-between gap-2 px-1 pb-2">
-        <p className="text-xs font-medium tracking-wide text-muted-foreground">播放列表</p>
+    <div className={cn("flex min-h-0 flex-1 flex-col", !onTrackSelect && "rounded-[28px] glass p-3")}>
+      <div className={cn("flex items-center gap-2 pb-2", onTrackSelect ? "justify-end" : "justify-between px-1")}>
+        {!onTrackSelect && (
+          <p className="text-xs font-medium tracking-wide text-muted-foreground">播放列表</p>
+        )}
         <div className="flex items-center">
           {onCollapse ? (
             <Button variant="ghost" size="icon" className="hidden lg:inline-flex" onClick={onCollapse} aria-label="收起播放列表" title="收起">
               <PanelRightClose />
             </Button>
           ) : null}
-          <Button variant="ghost" size="sm" onClick={openFolder}>
+          <Button variant="ghost" size={onTrackSelect ? "default" : "sm"} onClick={openFolder}>
             <FolderOpen />
             文件夹
           </Button>
-          <Button variant="ghost" size="sm" onClick={openFiles}>
+          <Button variant={onTrackSelect ? "secondary" : "ghost"} size={onTrackSelect ? "default" : "sm"} onClick={openFiles}>
             <Upload />
             添加
           </Button>
         </div>
       </div>
       <FormatLockNote />
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         {tracks.length === 0 ? (
           <p className="px-2 py-8 text-center text-sm text-muted-foreground">
-            还没有歌曲。拖入文件或文件夹，或按 Ctrl+O。
+            {onTrackSelect ? "还没有歌曲，点「添加」选择音频文件。" : "还没有歌曲。拖入文件或文件夹，或按 Ctrl+O。"}
           </p>
         ) : (
           <ul className="flex flex-col gap-0.5">
             {tracks.map((t) => (
-              <TrackRow key={t.id} track={t} active={t.id === playback.trackId} playing={playback.playing} />
+              <TrackRow key={t.id} track={t} active={t.id === playback.trackId} playing={playback.playing} onSelect={onTrackSelect} />
             ))}
           </ul>
         )}
@@ -915,41 +1020,7 @@ function WallpaperLayer() {
   );
 }
 
-function MicButton() {
-  const [on, setOn] = useState(false);
-  const [busy, setBusy] = useState(false);
-  useEffect(() => onMicChange(() => setOn(micEnabled())), []);
-
-  return (
-    <Button
-      variant="ghost"
-      size="icon"
-      aria-pressed={on}
-      aria-label={on ? "关闭环境音律动" : "环境音律动（仅驱动本地动效）"}
-      title={on ? "关闭环境音律动" : "环境音律动（仅驱动本地光环动效，不开启语音通话）"}
-      className={cn(on && "text-accent")}
-      disabled={busy}
-      onClick={() => {
-        if (busy) return;
-        setBusy(true);
-        if (on) {
-          stopMic();
-          setBusy(false);
-          toast("已关闭环境音律动");
-          return;
-        }
-        void startMic()
-          .then(() => toast("已开启环境音律动（仅驱动本地画面，不传输语音）"))
-          .catch(() => toast("无法打开麦克风，请检查浏览器权限"))
-          .finally(() => setBusy(false));
-      }}
-    >
-      <AudioLines />
-    </Button>
-  );
-}
-
-function WallpaperButton() {
+function WallpaperButton({ withLabel = false }: { withLabel?: boolean }) {
   const ref = useRef<HTMLInputElement>(null);
   const [on, setOn] = useState(false);
   useEffect(() => {
@@ -988,7 +1059,7 @@ function WallpaperButton() {
       />
       <Button
         variant="ghost"
-        size="icon"
+        size={withLabel ? "default" : "icon"}
         aria-label={on ? "更换壁纸" : "自定义壁纸"}
         title={on ? "更换壁纸（右键或点旁侧按钮清除）" : "自定义壁纸"}
         className={cn(on && "text-accent")}
@@ -999,31 +1070,42 @@ function WallpaperButton() {
         }}
       >
         <ImagePlus />
+        {withLabel && (on ? "更换壁纸" : "自定义壁纸")}
       </Button>
       {on ? (
         <Button
           variant="ghost"
-          size="icon-sm"
+          size={withLabel ? "default" : "icon-sm"}
           aria-label="清除自定义壁纸"
           title="清除自定义壁纸"
           className="text-muted-foreground hover:text-foreground"
           onClick={() => apply(null)}
         >
           <X className="size-3.5" />
+          {withLabel && "清除"}
         </Button>
       ) : null}
     </div>
   );
 }
 
-function TrackRow({ track, active, playing }: { track: Track; active: boolean; playing: boolean }) {
+function TrackRow({ track, active, playing, onSelect }: {
+  track: Track;
+  active: boolean;
+  playing: boolean;
+  onSelect?: () => void;
+}) {
   return (
     <li className="group flex items-center gap-1 rounded-md pr-1 transition-colors duration-150 hover:bg-muted/60">
       <button
         type="button"
-        onClick={() => useListenStore.getState().select(track.id)}
+        onClick={() => {
+          useListenStore.getState().select(track.id);
+          onSelect?.();
+        }}
         className={cn(
           "flex min-w-0 flex-1 items-center gap-3 rounded-md px-2 py-2 text-left",
+          onSelect && "min-h-11",
           active && "bg-muted",
         )}
       >
@@ -1059,10 +1141,10 @@ function TrackRow({ track, active, playing }: { track: Track; active: boolean; p
       </button>
       <Button
         variant="ghost"
-        size="icon-sm"
+        size={onSelect ? "icon" : "icon-sm"}
         aria-label={`移除 ${track.title}`}
         title="从列表移除"
-        className="shrink-0 opacity-60 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100"
+        className={cn("shrink-0 opacity-60 focus:opacity-100", !onSelect && "sm:opacity-0 sm:group-hover:opacity-100")}
         onClick={(e) => {
           e.stopPropagation();
           removeTrackEverywhere(track.id);
@@ -1084,27 +1166,46 @@ function useAnalysis(id: string | undefined, autoRequest = false) {
   return info;
 }
 
-function AnalysisLine({ id, className }: { id: string; className?: string }) {
+function AnalysisLine({ id, audioFormat }: { id: string; audioFormat: string }) {
   const info = useAnalysis(id, true);
   const label = formatAnalysis(info);
-  if (!label) return null;
+  if (!label && !audioFormat) return null;
   const mix = formatCamelotHint(info);
   const analyzing = info?.status === "queued" || info?.status === "running";
   return (
-    <div className={cn("flex items-center justify-center gap-2.5", className)}>
-      {info?.status === "done" ? <CamelotWheel keyName={info.key} scale={info.scale} /> : null}
-      <div className="min-w-0 text-left">
-        <p
-          className={cn(
-            "font-mono text-xs tabular-nums tracking-wide text-muted-foreground",
-            analyzing && "wait-shimmer",
+    <>
+      <div className={cn(
+        "mt-1.5 items-center justify-center gap-2.5 lg:mx-auto lg:flex lg:w-fit lg:max-w-full lg:rounded-lg lg:bg-card lg:px-3 lg:py-1",
+        label ? "flex" : "hidden",
+      )}>
+        {info?.status === "done" ? <CamelotWheel keyName={info.key} scale={info.scale} /> : null}
+        <div className="min-w-0 text-left">
+          {label && (
+            <p className={cn(
+              "font-mono text-xs tabular-nums tracking-wide text-muted-foreground lg:text-sm lg:text-foreground",
+              analyzing && "wait-shimmer",
+            )}>
+              {label}
+            </p>
           )}
-        >
-          {label}
-        </p>
-        {mix ? <p className="mt-0.5 font-mono text-[11px] tabular-nums text-muted-foreground/80">{mix}</p> : null}
+          {mix && (
+            <p className="mt-0.5 font-mono text-[11px] tabular-nums text-muted-foreground/80 lg:text-xs lg:text-muted-foreground">
+              {mix}
+            </p>
+          )}
+          {audioFormat && (
+            <p className="mt-0.5 hidden font-mono text-xs tabular-nums tracking-wide text-muted-foreground lg:block">
+              {audioFormat}
+            </p>
+          )}
+        </div>
       </div>
-    </div>
+      {audioFormat && (
+        <p className="mt-1 font-mono text-xs tabular-nums tracking-wide text-muted-foreground lg:hidden">
+          {audioFormat}
+        </p>
+      )}
+    </>
   );
 }
 
@@ -1115,20 +1216,21 @@ function TrackAnalysisHint({ id }: { id: string }) {
   return <span className="mt-0.5 block truncate font-mono text-[11px] tabular-nums text-muted-foreground">{label}</span>;
 }
 
-function ChatPanel() {
+function ChatPanel({ inSheet = false }: { inSheet?: boolean }) {
   const meshConnected = useListenStore((s) => s.meshConnected);
   const chat = useListenStore((s) => s.chat);
   const [text, setText] = useState("");
-  const endRef = useRef<HTMLDivElement>(null);
+  const messages = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ block: "end" });
+    const list = messages.current;
+    if (list) list.scrollTop = list.scrollHeight;
   }, [chat.length]);
 
   if (meshConnected === 0) {
     return (
       <p className="mt-3 px-1 text-xs leading-relaxed text-muted-foreground">
-        文件经系统选择器读取，只在两台设备之间传送。Windows 与 Fedora Silverblue 都可打开同一链接。
+        {inSheet ? "对方加入后即可聊天。" : "文件经系统选择器读取，只在两台设备之间传送。Windows 与 Fedora Silverblue 都可打开同一链接。"}
       </p>
     );
   }
@@ -1140,9 +1242,12 @@ function ChatPanel() {
   };
 
   return (
-    <div className="mt-3 flex h-44 flex-col rounded-xl bg-card/60 p-3 shadow-[0_0_0_1px_rgba(255,255,255,0.06)]">
-      <p className="pb-2 text-xs font-medium tracking-wide text-muted-foreground">对话</p>
-      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto">
+    <div className={cn(
+      "flex flex-col",
+      inSheet ? "min-h-0 flex-1" : "mt-3 h-44 rounded-xl bg-card/60 p-3 shadow-[0_0_0_1px_rgba(255,255,255,0.06)]",
+    )}>
+      {!inSheet && <p className="pb-2 text-xs font-medium tracking-wide text-muted-foreground">对话</p>}
+      <div ref={messages} className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain">
         {chat.length === 0 ? (
           <p className="text-xs text-muted-foreground">说一句正在听的感受。</p>
         ) : (
@@ -1153,17 +1258,18 @@ function ChatPanel() {
             </p>
           ))
         )}
-        <div ref={endRef} />
       </div>
       <form onSubmit={onSubmit} className="mt-2 flex gap-2">
         <Input
           value={text}
           onChange={(e) => setText(e.target.value)}
           placeholder="写一句"
-          className="h-9"
+          aria-label="聊天消息"
+          className={inSheet ? "text-base" : "h-9"}
           maxLength={240}
+          enterKeyHint="send"
         />
-        <Button type="submit" size="sm" variant="secondary" disabled={!text.trim()}>
+        <Button type="submit" size={inSheet ? "default" : "sm"} variant="secondary" disabled={!text.trim()}>
           发送
         </Button>
       </form>
@@ -1182,15 +1288,58 @@ function MobilePlaylist({
   openFiles: () => void;
   openFolder: () => void;
 }) {
+  const inRoom = useListenStore((s) => !!s.roomCode);
+  const [chatOpen, setChatOpen] = useState(false);
+  const showChat = inRoom && chatOpen;
+  const close = () => {
+    setChatOpen(false);
+    onOpenChange(false);
+  };
+
   return (
-    <Drawer.Root open={open} onOpenChange={onOpenChange}>
+    <Drawer.Root open={open} handleOnly onOpenChange={(next) => {
+      if (next) onOpenChange(true);
+      else close();
+    }}>
       <Drawer.Portal>
         <Drawer.Overlay className="fixed inset-0 z-50 bg-overlay/70" />
-        <Drawer.Content className="fixed inset-x-0 bottom-0 z-50 flex h-[80dvh] flex-col rounded-t-xl bg-card p-4 shadow-[0_0_0_1px_rgba(255,255,255,0.08)]">
-          <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-foreground/20" />
-          <Drawer.Title className="sr-only">播放列表</Drawer.Title>
-          <PlaylistPanel openFiles={openFiles} openFolder={openFolder} />
-          <ChatPanel />
+        <Drawer.Content
+          className="mobile-sheet fixed inset-x-0 bottom-0 z-50 flex h-[80dvh] flex-col rounded-t-xl border border-border bg-card p-4"
+          onCloseAutoFocus={(event) => {
+            const control = document.getElementById("mobile-playlist-toggle");
+            if (!control?.getClientRects().length) return;
+            event.preventDefault();
+            control.focus({ preventScroll: true });
+          }}
+        >
+          <Drawer.Handle className="mb-2 shrink-0" />
+          <div className="flex shrink-0 items-center justify-between">
+            <Drawer.Title className="font-serif text-xl">播放列表</Drawer.Title>
+            <Drawer.Close asChild>
+              <Button variant="ghost" size="icon" aria-label="关闭播放列表">
+                <X />
+              </Button>
+            </Drawer.Close>
+          </div>
+          <Drawer.Description className="sr-only">选择歌曲，或在房间里聊天。</Drawer.Description>
+          {inRoom && (
+            <div role="group" aria-label="播放面板" className="mb-2 grid shrink-0 grid-cols-2 gap-1 rounded-lg bg-muted p-1">
+              <Button variant={!showChat ? "secondary" : "ghost"} aria-pressed={!showChat} onClick={() => setChatOpen(false)}>
+                歌曲
+              </Button>
+              <Button variant={showChat ? "secondary" : "ghost"} aria-pressed={showChat} onClick={() => setChatOpen(true)}>
+                房间聊天
+              </Button>
+            </div>
+          )}
+          {showChat ? (
+            <ChatPanel inSheet />
+          ) : (
+            <>
+              <PlaybackModes labels />
+              <PlaylistPanel openFiles={openFiles} openFolder={openFolder} onTrackSelect={close} />
+            </>
+          )}
         </Drawer.Content>
       </Drawer.Portal>
     </Drawer.Root>
@@ -1243,9 +1392,13 @@ function InviteDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>邀请一起听</DialogTitle>
+          <DialogTitle>
+            <span className="lg:hidden">房间与邀请</span>
+            <span className="hidden lg:inline">邀请一起听</span>
+          </DialogTitle>
           <DialogDescription>
-            把房间号或链接发给对方。请对方用 Safari / Chrome 打开同一发布页，不要打开对话预览。文件只在你们之间传送。
+            <span className="lg:hidden">把房间号或邀请链接发给对方，对方用浏览器打开即可加入。</span>
+            <span className="hidden lg:inline">把房间号或链接发给对方。请对方用 Safari / Chrome 打开同一发布页，不要打开对话预览。文件只在你们之间传送。</span>
           </DialogDescription>
         </DialogHeader>
         {!roomCode ? (
@@ -1253,17 +1406,21 @@ function InviteDialog({
         ) : (
           <div className="flex flex-col gap-4">
             <p className="text-center font-mono text-3xl tracking-[0.35em]">{code}</p>
-            <div className="flex gap-2">
-              <Button variant="secondary" className="flex-1" onClick={() => void copy("code")}>
+            <Button onClick={() => void share()} className="lg:hidden">
+              <Share2 />
+              分享邀请
+            </Button>
+            <div className="grid grid-cols-2 gap-2 lg:flex">
+              <Button variant="secondary" className="min-w-0 px-2.5 lg:flex-1 lg:px-4" onClick={() => void copy("code")}>
                 {copied === "code" ? <Check /> : <Copy />}
                 复制房间号
               </Button>
-              <Button variant="secondary" className="flex-1" onClick={() => void copy("link")}>
+              <Button variant="secondary" className="min-w-0 px-2.5 lg:flex-1 lg:px-4" onClick={() => void copy("link")}>
                 {copied === "link" ? <Check /> : <Link2 />}
                 复制链接
               </Button>
             </div>
-            <Button variant="ghost" onClick={() => void share()}>
+            <Button variant="ghost" className="hidden lg:inline-flex" onClick={() => void share()}>
               <Share2 />
               系统分享
             </Button>
@@ -1273,6 +1430,7 @@ function InviteDialog({
                 onChange={(e) => setNameDraft(e.target.value)}
                 maxLength={24}
                 aria-label="我的名字"
+                className="text-base lg:text-sm"
               />
               <Button
                 variant="secondary"
@@ -1281,7 +1439,8 @@ function InviteDialog({
                   toast("署名已更新");
                 }}
               >
-                署名
+                <span className="lg:hidden">保存名字</span>
+                <span className="hidden lg:inline">署名</span>
               </Button>
             </div>
             <p className="text-xs text-muted-foreground">
@@ -1299,16 +1458,34 @@ function InviteDialog({
 }
 
 function JoinDialog({
+  compact,
   open,
   onOpenChange,
   onJoin,
 }: {
+  compact: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onJoin: (code: string) => void;
 }) {
-  const [code, setCode] = useState("");
-  const [name, setName] = useState(useListenStore.getState().name);
+  const localName = useListenStore((s) => s.name);
+  const [roomInput, setRoomInput] = useState("");
+  const [name, setName] = useState(localName);
+  const isNonInviteUrl = compact && roomInput.includes("/") && !/\/r\/[a-z0-9_-]{4,16}/i.test(roomInput);
+  const code = isNonInviteUrl ? "" : parseRoomInput(roomInput);
+  const nameInput = (
+    <Input
+      value={name}
+      onChange={(e) => setName(e.target.value)}
+      placeholder="你的名字"
+      aria-label="你的名字"
+      className={compact ? "text-base" : undefined}
+      maxLength={24}
+    />
+  );
+  useEffect(() => {
+    if (open) setName(localName);
+  }, [open, localName]);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
@@ -1320,23 +1497,28 @@ function JoinDialog({
           className="flex flex-col gap-3"
           onSubmit={(e) => {
             e.preventDefault();
+            if (code.length < 4) return;
             useListenStore.getState().setName(name);
             onJoin(code);
+            if (compact) setRoomInput("");
             onOpenChange(false);
           }}
         >
-          <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="你的名字" maxLength={24} />
+          {!compact && nameInput}
           <Input
-            value={code}
-            onChange={(e) => setCode(parseRoomInput(e.target.value))}
+            value={roomInput}
+            onChange={(e) => setRoomInput(compact ? e.target.value : parseRoomInput(e.target.value))}
             placeholder="房间号或链接"
-            className="font-mono tracking-[0.28em] uppercase"
-            autoFocus
+            aria-label="房间号或邀请链接"
+            className={compact ? "font-mono text-base" : "font-mono tracking-[0.28em] uppercase"}
+            autoFocus={!compact}
             autoCapitalize="characters"
             autoCorrect="off"
+            spellCheck={false}
             enterKeyHint="go"
             inputMode="text"
           />
+          {compact && nameInput}
           <Button type="submit" disabled={code.length < 4}>
             进入
           </Button>
@@ -1347,17 +1529,19 @@ function JoinDialog({
 }
 
 function GestureGate() {
-  if (!useListenStore((s) => s.needsGesture)) return null;
+  const needsGesture = useListenStore((s) => s.needsGesture);
+  const inRoom = useListenStore((s) => !!s.roomCode);
+  if (!needsGesture) return null;
   return (
     <button
       type="button"
       className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-overlay/80"
-      onClick={() => useListenStore.getState().play()}
+      onClick={() => engine.unlock()}
     >
       <span className="flex size-16 items-center justify-center rounded-full bg-primary text-primary-foreground">
         <Play className="size-7 translate-x-px" />
       </span>
-      <span className="font-serif text-2xl">点按开始同步</span>
+      <span className="font-serif text-2xl">{inRoom ? "点按准备播放" : "点按开始播放"}</span>
       <span className="text-sm text-muted-foreground">浏览器需要一次点击才能播放声音</span>
     </button>
   );
@@ -1403,5 +1587,5 @@ function DesktopHint() {
     }
   }, [allow, device]);
   if (!hint) return null;
-  return <p className="mt-2 max-w-sm text-center text-xs leading-relaxed text-muted-foreground">{hint}</p>;
+  return <p className="mt-2 hidden max-w-sm text-center text-xs leading-relaxed text-muted-foreground lg:block">{hint}</p>;
 }

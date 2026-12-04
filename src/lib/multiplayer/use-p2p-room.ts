@@ -17,7 +17,7 @@ export interface P2PRoomHandle {
   joined: boolean;
   broadcast: (data: unknown) => void;
   send: (data: unknown, peerId?: string) => void;
-  sendDirect: (data: unknown, peerId?: string) => Promise<boolean>;
+  sendDirect: (data: unknown, peerId: string) => Promise<boolean>;
   setAudioTrack: (track: MediaStreamTrack | null) => void;
   onMessage: (
     fn: (from: string, data: unknown, channel: "state" | "reliable") => void,
@@ -84,7 +84,7 @@ export function useP2PRoom(options: UseP2PRoomOptions = {}): P2PRoomHandle {
     [],
   );
   const sendDirect = useCallback(
-    (data: unknown, peerId?: string) =>
+    (data: unknown, peerId: string) =>
       roomRef.current ? roomRef.current.sendDirect(data, peerId) : Promise.resolve(false),
     [],
   );

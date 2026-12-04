@@ -39,7 +39,7 @@ const Slider = forwardRef<
       <SliderPrimitive.Track className="relative h-1 w-full grow overflow-hidden rounded-full bg-foreground/12">
         <SliderPrimitive.Range className="absolute h-full bg-foreground" />
       </SliderPrimitive.Track>
-      <SliderPrimitive.Thumb className="block size-3 rounded-full bg-foreground shadow-sm transition-[transform,box-shadow] duration-200 ease-out hover:scale-125 hover:shadow-[0_0_0_6px_rgba(255,255,255,0.12)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/70" />
+      <SliderPrimitive.Thumb aria-label={props["aria-label"]} className="block size-3 rounded-full bg-foreground shadow-sm transition-[transform,box-shadow] duration-200 ease-out hover:scale-125 hover:shadow-[0_0_0_6px_rgba(255,255,255,0.12)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/70" />
     </SliderPrimitive.Root>
   );
 });

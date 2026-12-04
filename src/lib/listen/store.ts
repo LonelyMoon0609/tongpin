@@ -44,6 +44,7 @@ export interface ListenState {
   volume: number;
   visualizerScale: number;
   needsGesture: boolean;
+  readyTrackId: string | null;
   chat: ChatLine[];
   peerNames: Record<string, string>;
   peerCaps: Record<string, ClientCaps>;
@@ -61,6 +62,7 @@ export interface ListenState {
   setVolume: (v: number) => void;
   setVisualizerScale: (v: number) => void;
   setNeedsGesture: (v: boolean) => void;
+  setReadyTrack: (id: string | null) => void;
   rememberPeer: (id: string, name: string) => void;
   rememberCaps: (id: string, caps: ClientCaps) => void;
   forgetPeer: (id: string) => void;
@@ -84,6 +86,8 @@ export interface ListenState {
   toggleShuffle: () => void;
   cycleRepeat: () => void;
   reportTime: (position: number, duration: number) => void;
+  holdRoomPlayback: (position?: number) => void;
+  scheduleRoomPlayback: (startAt: number) => void;
   setDuration: (id: string, duration: number) => void;
   handleEnded: (isAuthority: boolean) => void;
   applyRemote: (patch: {
@@ -91,6 +95,7 @@ export interface ListenState {
     playing?: boolean;
     position?: number;
     at: number;
+    startAt?: number | null;
     seq: number;
     shuffle?: boolean;
     repeat?: RepeatMode;
@@ -100,10 +105,14 @@ export interface ListenState {
 }
 
 function bump(playback: Playback, patch: Partial<Playback>): Playback {
+  const restart =
+    (patch.playing !== undefined && patch.playing !== playback.playing) ||
+    (patch.trackId !== undefined && patch.trackId !== playback.trackId);
   return {
     ...playback,
+    startAt: restart ? null : playback.startAt,
     ...patch,
-    at: getSyncedNow(),
+    at: patch.at ?? getSyncedNow(),
     seq: playback.seq + 1,
   };
 }
@@ -131,12 +140,13 @@ export const useListenStore = create<ListenState>((set, get) => ({
   name: "听者",
   roomCode: null,
   tracks: [],
-  playback: { trackId: null, playing: false, position: 0, at: getSyncedNow(), seq: 0 },
+  playback: { trackId: null, playing: false, position: 0, at: getSyncedNow(), startAt: null, seq: 0 },
   shuffle: false,
   repeat: "off",
   volume: 0.9,
   visualizerScale: loadInitialVisualizerScale(),
   needsGesture: false,
+  readyTrackId: null,
   chat: [],
   peerNames: {},
   peerCaps: {},
@@ -146,13 +156,29 @@ export const useListenStore = create<ListenState>((set, get) => ({
   createdHere: false,
   gapUntil: null,
 
-  setSelfId: (id) => set({ selfId: id }),
+  setSelfId: (id) =>
+    set((s) => ({
+      selfId: id,
+      tracks: s.tracks.map((track) => track.ownerId === s.selfId ? { ...track, ownerId: id } : track),
+    })),
   setName: (name) => {
     const trimmed = name.trim().slice(0, 24) || "听者";
     saveName(trimmed);
     set({ name: trimmed });
   },
-  setRoomCode: (code) => set({ roomCode: code }),
+  setRoomCode: (code) =>
+    set((s) => {
+      if (s.roomCode === code) return s;
+      if (code && !s.createdHere) {
+        clearGapTimer();
+        return {
+          roomCode: code,
+          gapUntil: null,
+          playback: { trackId: null, playing: false, position: 0, at: getSyncedNow(), startAt: null, seq: 0 },
+        };
+      }
+      return { roomCode: code, playback: bump(s.playback, { startAt: null }) };
+    }),
   setCreatedHere: (v) => set({ createdHere: v }),
   setDragging: (v) => set({ dragging: v }),
   setVolume: (v) => set({ volume: Math.min(1, Math.max(0, v)) }),
@@ -168,6 +194,7 @@ export const useListenStore = create<ListenState>((set, get) => ({
     set({ visualizerScale: clamped });
   },
   setNeedsGesture: (v) => set({ needsGesture: v }),
+  setReadyTrack: (id) => set((s) => s.readyTrackId === id ? s : { readyTrackId: id }),
   rememberPeer: (id, name) =>
     set((s) => ({ peerNames: { ...s.peerNames, [id]: name } })),
   rememberCaps: (id, caps) =>
@@ -204,7 +231,7 @@ export const useListenStore = create<ListenState>((set, get) => ({
         tracks: kept,
         gapUntil: null,
         playback: keepCurrent
-          ? s.playback
+          ? bump(s.playback, { startAt: null })
           : bump(s.playback, { trackId: kept[0]?.id ?? null, playing: false, position: 0 }),
       };
     }),
@@ -286,9 +313,11 @@ export const useListenStore = create<ListenState>((set, get) => ({
   },
 
   setReady: (id, ready) =>
-    set((s) => ({
-      tracks: s.tracks.map((t) => (t.id === id ? { ...t, ready } : t)),
-    })),
+    set((s) => {
+      const track = s.tracks.find((t) => t.id === id);
+      if (!track || track.ready === ready || track.ready >= 1) return s;
+      return { tracks: s.tracks.map((t) => t.id === id ? { ...t, ready } : t) };
+    }),
 
   completeRemoteFile: (id, parts, mime) => {
     const existing = get().tracks.find((t) => t.id === id);
@@ -422,7 +451,7 @@ export const useListenStore = create<ListenState>((set, get) => ({
     const { playback, tracks } = get();
     const id = playback.trackId;
     const durPatch =
-      id && duration && Number.isFinite(duration)
+      id && duration && Number.isFinite(duration) && tracks.some((t) => t.id === id && t.duration <= 0)
         ? tracks.map((t) => (t.id === id && t.duration <= 0 ? { ...t, duration } : t))
         : tracks;
     if (Math.abs(position - playback.position) < 0.2 && durPatch === tracks) return;
@@ -431,11 +460,25 @@ export const useListenStore = create<ListenState>((set, get) => ({
       playback: { ...playback, position, at: getSyncedNow() },
     });
   },
+  holdRoomPlayback: (position) =>
+    set((s) => {
+      if (!s.roomCode || s.playback.startAt === null) return s;
+      return {
+        playback: bump(s.playback, { startAt: null, position: position ?? s.playback.position }),
+      };
+    }),
+  scheduleRoomPlayback: (startAt) =>
+    set((s) => {
+      if (!s.roomCode || !s.playback.playing || s.playback.startAt !== null) return s;
+      return { playback: bump(s.playback, { startAt, at: startAt }) };
+    }),
   setDuration: (id, duration) => {
     if (!Number.isFinite(duration) || duration <= 0) return;
-    set((s) => ({
-      tracks: s.tracks.map((t) => (t.id === id ? { ...t, duration } : t)),
-    }));
+    set((s) => {
+      const track = s.tracks.find((t) => t.id === id);
+      if (!track || track.duration === duration) return s;
+      return { tracks: s.tracks.map((t) => (t.id === id ? { ...t, duration } : t)) };
+    });
   },
   handleEnded: (isAuthority) => {
     if (!isAuthority) return;
@@ -473,9 +516,18 @@ export const useListenStore = create<ListenState>((set, get) => ({
     const now = getSyncedNow();
     set((s) => {
       const nextPlaying = patch.playing ?? s.playback.playing;
-      const rawDelayMs = typeof patch.at === "number" ? now - patch.at : 0;
+      const trackId = patch.trackId === undefined ? s.playback.trackId : patch.trackId;
+      const startAt = !nextPlaying
+        ? null
+        : patch.startAt !== undefined
+          ? patch.startAt
+          : trackId === s.playback.trackId ? s.playback.startAt : null;
+      const anchor = Math.max(patch.at, startAt ?? 0);
+      const rawDelayMs = now - anchor;
       const transitSec =
-        nextPlaying && rawDelayMs > 0 && rawDelayMs < 8000 ? rawDelayMs / 1000 : 0;
+        nextPlaying && (!s.roomCode || startAt !== null) && rawDelayMs > 0 && rawDelayMs < 8000
+          ? rawDelayMs / 1000
+          : 0;
       const nextPosition =
         typeof patch.position === "number"
           ? Math.max(0, patch.position + transitSec)
@@ -485,10 +537,11 @@ export const useListenStore = create<ListenState>((set, get) => ({
         repeat: patch.repeat ?? s.repeat,
         gapUntil: null,
         playback: {
-          trackId: patch.trackId === undefined ? s.playback.trackId : patch.trackId,
+          trackId,
           playing: nextPlaying,
           position: nextPosition,
-          at: now,
+          at: Math.max(now, startAt ?? 0),
+          startAt,
           seq: Math.max(s.playback.seq, patch.seq),
         },
       };

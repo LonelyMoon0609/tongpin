@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { engine } from "@/lib/listen/engine";
 import { sampleRegionLuma } from "@/lib/listen/lens";
-import { mergeLevels, micEnabled, micLevels, micSpectrum, onMicChange } from "@/lib/listen/mic";
+import { mediaSpectrum, useMediaMonitor } from "@/lib/listen/media-monitor";
+import { levelsFromSpectrum, mergeLevels, micEnabled, micLevels, micSpectrum, onMicChange } from "@/lib/listen/mic";
 import { useListenStore } from "@/lib/listen/store";
 import { cn } from "@/lib/utils";
 
@@ -206,10 +207,11 @@ export function ParticleRing({
       const userScale = Math.min(1.4, Math.max(0.4, scaleRef.current || 0.85));
       const scaledCore = core * userScale;
 
-      const levels = mergeLevels(engine.getLevels(), micLevels());
+      const captured = mediaSpectrum();
+      const levels = mergeLevels(mergeLevels(engine.getLevels(), micLevels()), levelsFromSpectrum(captured));
       const { bass, mid, high } = levels;
-      const spec = louderSpec(engine.getSpectrum(), micSpectrum());
-      const live = playingRef.current || micEnabled();
+      const spec = louderSpec(louderSpec(engine.getSpectrum(), micSpectrum()), captured);
+      const live = playingRef.current || micEnabled() || useMediaMonitor.getState().scope !== null;
       const lightBg = luma > 0.48;
       const ink = lightBg ? "0,0,0" : "255,255,255";
       const glow = lightBg ? "20,80,90" : "80,210,255";
@@ -417,6 +419,9 @@ export function ParticleRing({
     window.addEventListener("transitionstart", onTransition);
     window.addEventListener("resize", resize);
     const unsubMic = onMicChange(wake);
+    const unsubMedia = useMediaMonitor.subscribe((state, prev) => {
+      if (state.scope !== prev.scope) wake();
+    });
     const ro = new ResizeObserver(() => {
       startActiveTracking(350);
     });
@@ -436,6 +441,7 @@ export function ParticleRing({
       window.removeEventListener("transitionstart", onTransition);
       window.removeEventListener("resize", resize);
       unsubMic();
+      unsubMedia();
       ro.disconnect();
     };
   }, [mounted]);

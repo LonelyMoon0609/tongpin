@@ -31,6 +31,7 @@ export interface Playback {
   playing: boolean;
   position: number;
   at: number;
+  startAt: number | null;
   seq: number;
 }
 
@@ -43,19 +44,22 @@ export interface ChatLine {
 }
 
 export type WireMsg =
-  | { type: "hello"; name: string; platform?: "ios" | "android" | "desktop"; exts?: string[] }
+  | { type: "hello"; name: string; platform?: "ios" | "android" | "desktop"; exts?: string[]; binaryFiles?: boolean }
   | { type: "playlist"; tracks: Track[] }
   | { type: "track"; track: Track }
   | { type: "remove"; trackId: string }
   | { type: "file-start"; trackId: string; size: number; mime: string; total: number }
   | { type: "file-chunk"; trackId: string; index: number; data: string }
   | { type: "file-end"; trackId: string }
+  | { type: "ready"; trackId: string | null; seq: number }
+  | { type: "media-share"; sharing: boolean }
   | {
       type: "ctrl";
       action: "play" | "pause" | "seek" | "select";
       trackId?: string | null;
       position?: number;
       at: number;
+      startAt?: number | null;
       seq: number;
       shuffle?: boolean;
       repeat?: RepeatMode;
@@ -65,7 +69,9 @@ export type WireMsg =
       trackId: string | null;
       playing: boolean;
       position: number;
+      duration?: number;
       at: number;
+      startAt?: number | null;
       seq: number;
       shuffle: boolean;
       repeat: RepeatMode;
